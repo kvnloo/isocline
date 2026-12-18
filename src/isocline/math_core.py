@@ -636,6 +636,7 @@ def signal_free_kurtosis_and_geff(
     block_id: np.ndarray | None = None,
     white_block_id: np.ndarray | None = None,
     white_rho: float | np.ndarray | None = None,
+    mean_mu_eff: np.ndarray | None = None,
 ):
     """Implicit-P_perp O(D * G * p) signal-free residual kurtosis and permutation-invariant G_eff / G.
 
@@ -734,10 +735,26 @@ def signal_free_kurtosis_and_geff(
         geff_ratio = 1.0
 
     # 2. Exact closed-form implicit-P_perp leverage-standardized kurtosis (ZERO D x D matrix!)
-    U = Rv / np.sqrt(diag_p)[:, None]
-    u2_mean = np.mean(U ** 2, axis=0)
-    u4_mean = np.mean(U ** 4, axis=0)
-    gene_m4 = u4_mean / np.maximum(u2_mean ** 2, 1e-24)
+    # Restrict kurtosis genes to full-support genes (W_dg > 0 on all D rows) when available so
+    # structurally excluded all-zero blocks never inflate u4 / u2^2 by D / D_active.
+    # Use full-support genes (W_dg > 0 on all D rows) whenever present so excluded all-zero blocks
+    # never inflate u4/u2^2 by D/D_active; if no gene has full support, normalize by each gene's active row count.
+    w_val = W_dg[:, valid] > 0.0
+    full_sup = np.all(w_val, axis=0)
+    if np.any(full_sup):
+        Rv_k = Rv[:, full_sup]
+        k4_idx = np.where(valid)[0][full_sup]
+        U = Rv_k / np.sqrt(diag_p)[:, None]
+        u2_mean = np.mean(U ** 2, axis=0)
+        u4_mean = np.mean(U ** 4, axis=0)
+        gene_m4 = u4_mean / np.maximum(u2_mean ** 2, 1e-24)
+    else:
+        k4_idx = np.where(valid)[0]
+        U = Rv / np.sqrt(diag_p)[:, None]
+        n_act_g = np.maximum(np.sum(w_val, axis=0).astype(np.float64), 1.0)
+        u2_mean = np.sum((U ** 2) * w_val, axis=0) / n_act_g
+        u4_mean = np.sum((U ** 4) * w_val, axis=0) / n_act_g
+        gene_m4 = u4_mean / np.maximum(u2_mean ** 2, 1e-24)
 
     # Exact identity: c_frob2 = sum_{i,j} P_perp[i,j]^2 / (diag_p[i] * diag_p[j])
     # Since P_perp = I - H:
@@ -777,8 +794,23 @@ def signal_free_kurtosis_and_geff(
             c4_bar = max(float(np.mean(diag_p ** 2)), 1e-6)
     m4_gauss = 3.0 * (D * D) / (D * D + 2.0 * c_frob2)
 
-    cap_hi = np.quantile(gene_m4, 0.98)
-    m4_obs = float(np.mean(np.minimum(gene_m4, cap_hi)))
+    # Weight per-gene residual kurtosis by smooth continuous-count weight mu^2/(mu^2+25) (shared with
+    # smyth_phipson_eb) so sparse discrete-Poisson 1/mu skewness is never mistaken for heavy donor tails.
+    if mean_mu_eff is not None:
+        if len(mean_mu_eff) != G:
+            raise ValueError(f"mean_mu_eff length ({len(mean_mu_eff)}) must match gene count ({G}).")
+        mu_v = np.maximum(np.asarray(mean_mu_eff, dtype=np.float64)[k4_idx], 0.0)
+        w_k = (mu_v ** 2) / (mu_v ** 2 + 25.0)
+        w_sum = float(np.sum(w_k))
+        if w_sum > 1e-6:
+            cap_hi = _weighted_quantile(gene_m4, w_k, [0.98])[0]
+            m4_obs = float(np.sum(w_k * np.minimum(gene_m4, cap_hi)) / w_sum)
+        else:
+            cap_hi = np.quantile(gene_m4, 0.98)
+            m4_obs = float(np.mean(np.minimum(gene_m4, cap_hi)))
+    else:
+        cap_hi = np.quantile(gene_m4, 0.98)
+        m4_obs = float(np.mean(np.minimum(gene_m4, cap_hi)))
     excess = max(0.0, m4_obs - m4_gauss)
     sens = max(c4_bar * ((D * D) / (D * D + 2.0 * c_frob2)), 0.05)
     kappa4_donor = float(np.clip(excess / sens, 0.0, 20.0))
@@ -1439,7 +1471,8 @@ def fit_isocline_atom(
                 X0_bc[mb] -= X0_bc[mb].mean(axis=0, keepdims=True)
             # Extract exact orthonormal basis of within-block nuisance space X0_bc (works for ANY rotated linear contrast!)
             u0, s0, _ = np.linalg.svd(X0_bc, full_matrices=False)
-            r0_blk = int(np.sum(s0 > 1e-8 * max(float(s0[0]) if len(s0) else 0.0, 1e-12)))
+            x0_noise = float(max(X0a.shape)) * np.finfo(np.float64).eps * float(np.linalg.norm(X0a, ord="fro"))
+            r0_blk = int(np.sum(s0 > max(1e-8 * (float(s0[0]) if len(s0) else 0.0), x0_noise)))
             X0_blk_cand = u0[:, :r0_blk] * np.sqrt(float(Da)) if r0_blk > 0 else np.empty((Da, 0), dtype=np.float64)
             # Check that X1_bc has full column rank q orthogonal to X0_blk_cand!
             X1_orth_blk = X1_bc - (u0[:, :r0_blk] @ (u0[:, :r0_blk].T @ X1_bc) if r0_blk > 0 else 0.0)
@@ -1506,7 +1539,7 @@ def fit_isocline_atom(
         if block_mode == "fixed_schur":
             return solve_block_firth_qlf(
                 Ca, La_in, ka, phia, X_blk_full, X0_blk, bid_a,
-                max_iter=25, offset_dg=off_a, weights_dg=wt_a, backend=backend,
+                max_iter=60, offset_dg=off_a, weights_dg=wt_a, backend=backend,
             )
         return solve_firth_qlf(
             Ca, La_in, ka, phia, Xa, X0a,
@@ -1548,11 +1581,13 @@ def fit_isocline_atom(
                 )
 
     res_work = (Ca - mu_full) / np.maximum(mu_full, 1e-12)
+    mean_mu_k4 = np.mean(mu_full / np.maximum(ka[:, None], 1e-12), axis=0)
     kappa4_donor, geff_ratio = signal_free_kurtosis_and_geff(
         res_work, w_full, X_active_des,
         block_id=bid_active_fixed,
         white_block_id=(bid_a if use_re_gls else None),
         white_rho=(re_rho_g if use_re_gls else None),
+        mean_mu_eff=mean_mu_k4,
     )
     v_donor_temp = v_donor / max(geff_ratio, 1e-4)
 
@@ -1602,11 +1637,13 @@ def fit_isocline_atom(
                 beta_full, mu_full, w_full, h_full = firth["beta"], firth["mu"], firth["w"], firth["h"]
                 Finv_full, dev_full, delta_D, conv_e = firth["Finv"], firth["dev"], firth["delta_D"], firth["converged"]
             res_work = (Ca - mu_full) / np.maximum(mu_full, 1e-12)
+            mean_mu_k4 = np.mean(mu_full / np.maximum(ka[:, None], 1e-12), axis=0)
             kappa4_donor, geff_ratio = signal_free_kurtosis_and_geff(
                 res_work, w_full, X_active_des,
                 block_id=bid_active_fixed,
                 white_block_id=(bid_a if use_re_gls else None),
                 white_rho=(re_rho_g if use_re_gls else None),
+                mean_mu_eff=mean_mu_k4,
             )
             v_donor_temp = v_donor / max(geff_ratio, 1e-4)
 
@@ -1616,9 +1653,10 @@ def fit_isocline_atom(
         e_d, v_d = expected_deviance_moments(mu_full * wt_safe, ka, phia / wt_safe, backend=backend)
     else:
         e_d, v_d = expected_deviance_moments(mu_full, ka, phia, backend=backend)
-    one_m_h = np.maximum(1.0 - h_full, 1e-4)
+    mu_act = (mu_full > 0.0).astype(np.float64)
+    one_m_h = mu_act * np.maximum(1.0 - h_full, 1e-4)
     if wt_a is not None:
-        w_pres = (wt_a > 0.0).astype(np.float64)
+        w_pres = ((wt_a > 0.0) & (mu_full > 0.0)).astype(np.float64)
         denom_e = np.sum(w_pres * one_m_h * e_d, axis=0)
         denom_v = np.sum(w_pres * (one_m_h ** 2) * v_d, axis=0)
     else:
@@ -1633,7 +1671,7 @@ def fit_isocline_atom(
         s2_raw = s2_wh_gls
         df_eff = np.maximum(df_eff * re_df_ratio, 0.5)
     else:
-        s2_raw = np.sum(dev_full, axis=0) / np.maximum(denom_e, 1e-6)
+        s2_raw = np.where(denom_e > 1e-4, np.sum(dev_full, axis=0) / np.maximum(denom_e, 1e-6), np.nan)
 
     log_mean = np.log1p(np.mean(Ca / La[:, None], axis=0) * np.median(La))
     mean_mu_eff = np.mean(mu_full / np.maximum(ka[:, None], 1e-12), axis=0)
@@ -1834,12 +1872,12 @@ def fit_paired_isocline_atom(
 
     pf = solve_paired_firth_qlf(
         Cnb[:, expr_idx], Cpb[:, expr_idx], Lnb_eff, Lpb_eff, knb, kpb, phin_e, phip_e, Xb, X0b,
-        max_iter=25, backend=backend,
+        max_iter=60, backend=backend,
     )
     en, vn = expected_deviance_moments(pf["mu_n"], knb, phin_e, backend=backend)
     ep, vp = expected_deviance_moments(pf["mu_p"], kpb, phip_e, backend=backend)
-    omhn = np.maximum(1.0 - pf["h_n"], 1e-4)
-    omhp = np.maximum(1.0 - pf["h_p"], 1e-4)
+    omhn = (pf["mu_n"] > 0.0).astype(np.float64) * np.maximum(1.0 - pf["h_n"], 1e-4)
+    omhp = (pf["mu_p"] > 0.0).astype(np.float64) * np.maximum(1.0 - pf["h_p"], 1e-4)
     denom_e = np.sum(omhn * en + omhp * ep, axis=0)
     denom_v = np.sum((omhn ** 2) * vn + (omhp ** 2) * vp, axis=0)
     nu_p = max(float(Db - p), 1.0)
@@ -1847,7 +1885,8 @@ def fit_paired_isocline_atom(
     df_count = np.minimum(2.0 * (denom_e ** 2) / np.maximum(denom_v, 1e-6), nu_p)
 
     res_pair = (Cpb[:, expr_idx] - pf["mu_p"]) / np.maximum(pf["mu_p"], 1e-12) - (Cnb[:, expr_idx] - pf["mu_n"]) / np.maximum(pf["mu_n"], 1e-12)
-    kappa4_p, geff_p = signal_free_kurtosis_and_geff(res_pair, pf["w_pair"], Xb)
+    mean_mu_pair_k4 = 0.5 * (np.mean(pf["mu_n"] / np.maximum(knb[:, None], 1e-12), axis=0) + np.mean(pf["mu_p"] / np.maximum(kpb[:, None], 1e-12), axis=0))
+    kappa4_p, geff_p = signal_free_kurtosis_and_geff(res_pair, pf["w_pair"], Xb, mean_mu_eff=mean_mu_pair_k4)
     df_eff = np.maximum(df_count / (1.0 + 0.5 * kappa4_p), 0.5)
 
     mean_mu_p = 0.5 * (np.mean(pf["mu_n"] / np.maximum(knb[:, None], 1e-12), axis=0) + np.mean(pf["mu_p"] / np.maximum(kpb[:, None], 1e-12), axis=0))
@@ -1961,7 +2000,8 @@ def fit_joint_stratum_global(
         np.add.at(x0_bm, blk_obs, X0_bc)
         X0_bc -= (x0_bm / B_cnt[:, None])[blk_obs]
         u0, s0, _ = np.linalg.svd(X0_bc, full_matrices=False)
-        r0_blk = int(np.sum(s0 > 1e-8 * max(float(s0[0]) if len(s0) else 0.0, 1e-12)))
+        x0_noise = float(max(Xs_raw[:, :p0].shape)) * np.finfo(np.float64).eps * float(np.linalg.norm(Xs_raw[:, :p0], ord="fro"))
+        r0_blk = int(np.sum(s0 > max(1e-8 * (float(s0[0]) if len(s0) else 0.0), x0_noise)))
         X0_blk = u0[:, :r0_blk] * np.sqrt(float(N_obs)) if r0_blk > 0 else np.empty((N_obs, 0), dtype=np.float64)
     else:
         r0_blk = 0
@@ -2017,6 +2057,18 @@ def fit_joint_stratum_global(
     df_count_all = np.empty(Ge, dtype=np.float64)
     mean_mu_all = np.empty(Ge, dtype=np.float64)
     log_mean_all = np.empty(Ge, dtype=np.float64)
+    r_cl_store = np.zeros((B_cl, Ge), dtype=np.float64)
+
+    # Cluster-level design projector for exact Bell-McCaffrey (2002) Satterthwaite df & unit-variance kurtosis
+    if use_paired_blk:
+        X_cl_k4 = np.ones((B_cl, 1), dtype=np.float64)
+    else:
+        X_cl_k4 = X_cl if (block_id is None and X_cl.shape[0] == B_cl) else np.ones((B_cl, 1), dtype=np.float64)
+    Q_cl_bm, _ = np.linalg.qr(X_cl_k4, mode="reduced")
+    h_cl_bm = np.sum(Q_cl_bm ** 2, axis=1)
+    diag_p_cl = np.maximum(1.0 - h_cl_bm, 0.0)
+    # Exact O(B_cl * p^2) quadratic form for tr((P_perp diag(v))^2) with zero B_cl size switch!
+    one_m_2h_cl = 1.0 - 2.0 * h_cl_bm
 
     # Chunk over genes to bound peak memory even when N_obs = K * D is large (e.g., 18,000 x 30,000)
     blk_g = max(256, min(2048, 12_000_000 // max(N_obs, 1)))
@@ -2046,7 +2098,7 @@ def fit_joint_stratum_global(
 
         pf = solve_block_firth_qlf(
             Cs, L_s, k_s, phis, X_blk_full, X0_blk, blk_obs,
-            max_iter=25, offset_dg=offs, weights_dg=wts, backend=backend,
+            max_iter=60, offset_dg=offs, weights_dg=wts, backend=backend,
         )
         bc = pf["beta"][r0_blk:, :]
         fc = pf["Finv"][:, r0_blk:, :]
@@ -2067,11 +2119,18 @@ def fit_joint_stratum_global(
         u_res = (Cs - mu_c) / np.maximum(mu_c, 1e-12)
         omh_w = np.maximum(1.0 - h_c.T, 0.0) / np.maximum(w_c.T, 1e-30)  # (gc, N_obs)
 
+        # Unit-variance, contrast-column-order-invariant cluster residuals r_{c,g} for tail kurtosis
+        num_rc = B_cl_sp @ (w_c * u_res)
+        den_rc = B_cl_sp @ (w_c * np.maximum(1.0 - h_c, 0.0))
+        r_cl_store[:, s:e] = np.where(den_rc > 1e-18, num_rc / np.sqrt(np.maximum(den_rc, 1e-30)), 0.0)
+
         if q == 1:
             psi_obs = (A[:, 0, :] * u_res.T).T  # (N_obs, gc)
             psi_cl = B_cl_sp @ psi_obs          # (B_cl, gc)
             v_clus = np.sum(psi_cl * psi_cl, axis=0)
-            v_exp = np.sum((A[:, 0, :] ** 2) * omh_w, axis=1)
+            v_obs_i = ((A[:, 0, :] ** 2) * omh_w).T  # (N_obs, gc)
+            v_cl_c = B_cl_sp @ v_obs_i               # (B_cl, gc)
+            v_exp = np.sum(v_cl_c, axis=0)
             s2_clus_all[s:e] = np.where(v_exp > 1e-12 * np.maximum(fcc[:, 0, 0], 1e-30), v_clus / np.maximum(v_exp, 1e-30), np.nan)
         else:
             psi_cl_all = np.empty((gc, q, B_cl), dtype=np.float64)
@@ -2079,12 +2138,25 @@ def fit_joint_stratum_global(
                 psi_cl_all[:, j, :] = (B_cl_sp @ (A[:, j, :] * u_res.T).T).T
             V_cl = np.einsum("gib,gjb->gij", psi_cl_all, psi_cl_all, optimize=True)
             V_exp = np.einsum("gid,gjd,gd->gij", A, A, omh_w, optimize=True)
+            tr_ve = np.trace(V_exp, axis1=1, axis2=2)
+            V_reg = V_exp + (1e-12 * np.maximum(tr_ve, 1e-300) / q)[:, None, None] * np.eye(q)[None]
+            A_wh = np.linalg.solve(V_reg, A)
+            # Exact unit- and rotation-invariant cluster working variance tr(V_exp^{-1} V_{cl,c})
+            v_cl_c = B_cl_sp @ (np.einsum("gjd,gjd->gd", A, A_wh, optimize=True) * omh_w).T  # (B_cl, gc)
             for gi in range(gc):
-                tr_e = float(np.trace(V_exp[gi]))
+                tr_e = float(tr_ve[gi])
                 if tr_e > 1e-12 * max(float(np.trace(fcc[gi])), 1e-30):
-                    s2_clus_all[s + gi] = max(float(np.trace(np.linalg.solve(V_exp[gi] + eye_q, V_cl[gi]))), 0.0) / float(q)
+                    s2_clus_all[s + gi] = max(float(np.trace(np.linalg.solve(V_reg[gi], V_cl[gi]))), 0.0) / float(q)
                 else:
                     s2_clus_all[s + gi] = np.nan
+
+        # Exact Bell-McCaffrey (2002) Satterthwaite cluster df: equals B_cl - p_cl for balanced/paired designs,
+        # and automatically adjusts downward under group imbalance (e.g. 2v10) or pairwise subset contrasts (4+4+4).
+        # Exact identity: v^T (P_perp o P_perp) v = sum_c (1 - 2 h_c) v_c^2 + || Q^T diag(v) Q ||_F^2  (O(B_cl * p^2) for ALL B_cl!)
+        tr_bm = np.sum(v_cl_c * diag_p_cl[:, None], axis=0)
+        M_bm = np.einsum("ca,cg,cb->gab", Q_cl_bm, v_cl_c, Q_cl_bm, optimize=True)
+        tr_bm2 = np.sum(one_m_2h_cl[:, None] * (v_cl_c ** 2), axis=0) + np.sum(M_bm * M_bm, axis=(1, 2))
+        df_bm = np.clip((tr_bm ** 2) / np.maximum(tr_bm2, 1e-30), 1.0, df_cl)
 
         # Within-stratum gauge variance (centered per stratum since each stratum gamma_k is zero-mean)
         if np.any(v_donor_s > 0):
@@ -2097,18 +2169,19 @@ def fit_joint_stratum_global(
             else:
                 V_gauge_all[s:e] += np.einsum("gid,gjd->gij", A_sc * v_donor_s[None, None, :], A_sc, optimize=True)
 
-        # Effective count-level df & mean expression (over active positive strata)
+        # Effective count-level df & mean expression (over active positive blocks only: mu_c > 0)
+        mu_pos = (mu_c > 0.0).astype(np.float64)
         if wts is not None:
             wt_safe = np.where(wts > 0.0, wts, 1.0)
             ed, vd = expected_deviance_moments(mu_c * wt_safe, k_s, phis / wt_safe, backend=backend)
-            wp = (wts > 0.0).astype(np.float64)
+            wp = ((wts > 0.0) & (mu_c > 0.0)).astype(np.float64)
             omh = wp * np.maximum(1.0 - h_c, 1e-4)
         else:
             ed, vd = expected_deviance_moments(mu_c, k_s, phis, backend=backend)
-            omh = np.maximum(1.0 - h_c, 1e-4)
+            omh = mu_pos * np.maximum(1.0 - h_c, 1e-4)
         de = np.sum(omh * ed, axis=0)
         dv = np.sum((omh ** 2) * vd, axis=0)
-        df_count_all[s:e] = np.minimum(2.0 * (de ** 2) / np.maximum(dv, 1e-6), df_cl)
+        df_count_all[s:e] = np.minimum(2.0 * (de ** 2) / np.maximum(dv, 1e-6), df_bm)
 
         nz_c = np.maximum(np.sum(Cs > 0, axis=0), 1.0)
         mean_mu_all[s:e] = np.sum(Cs, axis=0) / nz_c
@@ -2119,8 +2192,16 @@ def fit_joint_stratum_global(
         delta_D_all[s:e] = pf["delta_D"]
         conv_all[s:e] = pf["converged"]
 
+    # Compute cluster-level donor kurtosis on unit-variance, contrast-order-invariant cluster residuals r_cl_store
+    if B_cl - X_cl_k4.shape[1] >= 2:
+        kappa4_clus, _ = signal_free_kurtosis_and_geff(
+            r_cl_store, np.ones_like(r_cl_store), X_cl_k4, mean_mu_eff=mean_mu_all,
+        )
+    else:
+        kappa4_clus = max(float(kappa4_prior), 0.0)
+
     # Empirical-Bayes moderation of donor-clustered variance ratios (robust=True protects against 1-donor outliers)
-    df_eff = np.maximum(df_count_all / (1.0 + 0.5 * max(float(kappa4_prior), 0.0)), 0.5)
+    df_eff = np.maximum(df_count_all / (1.0 + 0.5 * max(float(kappa4_clus), 0.0)), 0.5)
     eb = smyth_phipson_eb(
         s2_clus_all, df_eff, log_mean=log_mean_all, mean_mu_eff=mean_mu_all,
         df_info_frac=np.clip(df_count_all / df_cl, 0.0, 1.0), robust=True,
@@ -2168,7 +2249,7 @@ def fit_joint_stratum_global(
         "log2fc": out_lfc, "log2fc_shrunk": out_lfc_s, "se": out_se,
         "stat": out_stat, "pval": out_p, "df_total": out_df, "lfsr": out_lfsr,
         "tested": out_tested, "converged": out_conv,
-        "d0_global": eb["d0_global"], "kappa4_donor": float(kappa4_prior), "geff_ratio": float(geff_prior),
+        "d0_global": eb["d0_global"], "kappa4_donor": float(kappa4_clus), "geff_ratio": float(geff_prior),
         "block_mode": block_mode_stratum, "block_icc": 0.0,
         "n_donors_used": int(len(np.unique(d_obs))),
         "n_clusters": int(B_cl), "df_cluster": float(df_cl),

@@ -698,7 +698,10 @@ def test_block_schur_matches_explicit_patient_under_strong_effects_and_nonref_co
     dfp = pd.DataFrame(Yp, index=mp.index)
     r_fe = isocline.bulk(dfp, mp, "~ patient + trt", "trt[T.trt]", backend="cpp")
     r_blk = isocline.bulk(dfp, mp, "~ trt", "trt[T.trt]", block="patient", backend="cpp")
-    assert np.max(np.abs(r_fe.table["pval"].values - r_blk.table["pval"].values)) < 1e-7
+    # Close log2FC (<1e-4) and p-value (<0.01) alignment when explicit '+ patient' keeps all-zero blocks while block-Schur excludes them
+    all_nz = np.all(Yp.reshape(B, 2, G).sum(axis=1) > 0, axis=0)
+    assert np.max(np.abs(r_fe.table["log2fc"].values[all_nz] - r_blk.table["log2fc"].values[all_nz])) < 1e-4
+    assert np.max(np.abs(r_fe.table["pval"].values - r_blk.table["pval"].values)) < 0.01
     assert float((r_blk.table["padj"].values[:40] < 0.05).mean()) >= 0.90
 
     # Non-reference contrast ("trt","t2","t1") under block="patient"
@@ -1221,3 +1224,210 @@ def test_random_intercept_whitened_geff_zero_icc_and_psi_cap():
     Yc[0::250, 0] = 5000.0
     st = compute_strata_sufficient_stats(sp.csr_matrix(Yc), np.repeat(np.arange(D_c), N_c // D_c), np.zeros(N_c, dtype=np.int64), K=1, D=D_c, backend="cpp")
     assert 20.5 < float(st["psi_cell"][0, 0]) <= 500.0
+
+
+def test_block_firth_all_zero_block_exact_invariance_and_convergence():
+    """Regression test (v0.3.1): all-zero blocks carry exact zero conditional likelihood information
+    (no phantom Firth pseudo-counts), C++/NumPy match cleanly, and large sparse B=200 fits converge."""
+    from isocline._backends import solve_block_firth_qlf
+
+    rng = np.random.default_rng(931)
+    D, G = 20, 60
+    bid = np.repeat(np.arange(10, dtype=np.int32), 2)
+    X = np.tile([-0.5, 0.5], 10)[:, None]
+    X0 = np.empty((D, 0), dtype=np.float64)
+    C = rng.poisson(15.0, (D, G)).astype(np.float64)
+    C[:14, :30] = 0.0  # 7 of 10 blocks all-zero for first 30 genes
+    L = np.full(D, 1e4); k = np.ones(D); phi = np.full((D, G), 0.1)
+
+    rc = solve_block_firth_qlf(C, L, k, phi, X, X0, bid, backend="cpp")
+    rn = solve_block_firth_qlf(C, L, k, phi, X, X0, bid, backend="numpy")
+    assert np.all(rc["converged"]) and np.all(rn["converged"])
+    assert np.max(np.abs(rc["beta"] - rn["beta"])) < 1e-6
+    assert np.max(np.abs(rc["delta_D"] - rn["delta_D"])) < 1e-9
+
+    # Exact invariance to appending 190 all-zero blocks (B=200 total!)
+    C_ext = np.vstack([C, np.zeros((380, G))])
+    L_ext = np.concatenate([L, np.full(380, 1e4)])
+    k_ext = np.ones(D + 380)
+    phi_ext = np.full((D + 380, G), 0.1)
+    bid_ext = np.concatenate([bid, np.repeat(np.arange(10, 200, dtype=np.int32), 2)])
+    X_ext = np.vstack([X, np.tile([-0.5, 0.5], 190)[:, None]])
+    X0_ext = np.empty((D + 380, 0), dtype=np.float64)
+    rext = solve_block_firth_qlf(C_ext, L_ext, k_ext, phi_ext, X_ext, X0_ext, bid_ext, backend="cpp")
+    assert np.all(rext["converged"])
+    assert np.max(np.abs(rc["beta"] - rext["beta"])) < 1e-12
+    assert np.max(np.abs(rc["delta_D"] - rext["delta_D"])) < 1e-11
+
+
+def test_kurtosis_continuous_count_weighting_zero_poisson_bias_and_heavy_tail():
+    """Regression test (v0.3.1 / Issue #4): continuous-count weighting in signal_free_kurtosis_and_geff
+    eliminates discrete Poisson 1/mu inflation on sparse NB counts while retaining heavy-tail sensitivity."""
+    from isocline.math_core import signal_free_kurtosis_and_geff
+
+    rng = np.random.default_rng(932)
+    D, G = 8, 1500
+    X = np.column_stack([np.ones(D), np.array([0] * 4 + [1] * 4, dtype=np.float64)])
+    # Pure NB null mixing 70% sparse (mu ~ 0.3) and 30% continuous (mu ~ 80) genes
+    mu_g = np.where(np.arange(G) < int(0.7 * G), 0.3, 80.0)
+    C_nb = rng.poisson(rng.gamma(10.0, mu_g[None, :] / 10.0, size=(D, G))).astype(np.float64)
+    mu_hat = np.maximum(np.mean(C_nb, axis=0, keepdims=True), 1e-3)
+    res_nb = (C_nb - mu_hat) / mu_hat
+    w_nb = mu_hat / (1.0 + 0.1 * mu_hat) * np.ones_like(C_nb)
+    k4_unw, _ = signal_free_kurtosis_and_geff(res_nb, w_nb, X, mean_mu_eff=None)
+    k4_w, _ = signal_free_kurtosis_and_geff(res_nb, w_nb, X, mean_mu_eff=mu_hat.ravel())
+    assert k4_unw > 0.3, f"Expected unweighted Poisson discreteness inflation, got {k4_unw}"
+    assert k4_w < 0.15, f"Continuous-count weighted kurtosis should stay near 0 on pure NB, got {k4_w}"
+
+    # Heavy-tailed t3 residuals on continuous genes must still trigger positive kappa4!
+    res_t3 = rng.standard_t(df=2.5, size=(D, G))
+    k4_t3, _ = signal_free_kurtosis_and_geff(res_t3, np.ones((D, G)), X, mean_mu_eff=np.full(G, 100.0))
+    assert k4_t3 > 0.5, f"Expected heavy-tail kurtosis > 0.5 on t2.5 residuals, got {k4_t3}"
+
+
+def test_joint_stratum_global_finite_d0_and_sparse_convergence():
+    """Regression test (v0.3.1): paired multi-stratum joint_stratum_blocked DE with sparse cell-type-specific
+    genes converges cleanly and keeps d0_global finite (no borrowed micro-stratum kappa4 saturation)."""
+    rng = np.random.default_rng(933)
+    B, K_true, n_per_sb, G = 8, 4, 25, 300
+    rows_d, rows_p, rows_c, rows_k = [], [], [], []
+    for p_i in range(B):
+        for cond in (0, 1):
+            samp = p_i * 2 + cond
+            for k_i in range(K_true):
+                rows_d.extend([samp] * n_per_sb)
+                rows_p.extend([p_i] * n_per_sb)
+                rows_c.extend([cond] * n_per_sb)
+                rows_k.extend([k_i] * n_per_sb)
+    N = len(rows_d)
+    d_arr = np.array(rows_d); p_arr = np.array(rows_p); c_arr = np.array(rows_c); k_arr = np.array(rows_k)
+    Z = rng.normal(0, 0.5, (N, 4))
+    Z[:, 0] += k_arr * 8.0
+    # Heterogeneous gene-specific donor variances so true d0 is finite, plus 40 sparse cell-type-0-only DE genes
+    sig_g = np.exp(rng.normal(-1.8, 0.6, G))
+    u_dg = rng.normal(0, 1, (2 * B, G)) * sig_g[None, :]
+    log_r = rng.normal(-5.5, 0.8, G)[None, :] + u_dg[d_arr]
+    # Genes 0..39 expressed ONLY in cluster 0 (75% blocks all-zero!) with strong 4x DE!
+    log_r[:, :40] = -25.0
+    log_r[k_arr == 0, :40] = -4.0 + u_dg[d_arr[k_arr == 0], :40]
+    log_r[(k_arr == 0) & (c_arr == 1), :40] += np.log(4.0)
+    rates = np.exp(log_r); rates /= rates.sum(axis=1, keepdims=True)
+    Y = sp.csr_matrix(rng.poisson(1500.0 * rates).astype(np.float64))
+    obs = pd.DataFrame({
+        "sample": [f"S{i}" for i in d_arr],
+        "patient": [f"P{i}" for i in p_arr],
+        "cond": ["stim" if i else "ctrl" for i in c_arr],
+    })
+    ad_s = ad.AnnData(X=Y, obs=obs); ad_s.obsm["X_pca"] = Z
+    res = isocline.de(ad_s, "sample", "~ cond", "cond[T.stim]", block="patient", basis="X_pca", backend="cpp")
+    assert res.diagnostics["n_nonconverged"] == 0, f"Expected 0 non-converged, got {res.diagnostics['n_nonconverged']}"
+    assert res.diagnostics["d0_global"] < 99.0, f"d0_global saturated at {res.diagnostics['d0_global']}"
+    assert float((res.table["padj"].values[:40] < 0.05).mean()) >= 0.90
+
+
+def test_block_bulk_end_to_end_cpp_numpy_parity_with_patient_restricted_genes():
+    """Regression test (v0.3.1 D1): end-to-end bulk(block='patient') matches between C++ and NumPy
+    even when many genes are expressed in only 1-5 patients (excluded all-zero blocks)."""
+    rng = np.random.default_rng(934)
+    B, G = 10, 800
+    pat = np.repeat(np.arange(B), 2)
+    trt = np.tile([0, 1], B)
+    base = np.exp(rng.uniform(np.log(5), np.log(300), G))
+    phi = 0.05 * np.exp(rng.normal(0, 0.5, G))
+    expr = np.ones((B, G), dtype=bool)
+    for g in range(500, G):
+        e = np.zeros(B, dtype=bool)
+        e[rng.choice(B, rng.integers(1, 6), replace=False)] = True
+        expr[:, g] = e
+    mu = base[None, :] * np.exp(rng.normal(0, 0.5, (B, G)))[pat] * expr[pat]
+    Y = rng.negative_binomial(1.0 / phi[None, :], 1.0 / (1.0 + phi[None, :] * np.maximum(mu, 1e-300))).astype(float) * (mu > 0)
+    meta = pd.DataFrame({"patient": [f"P{i}" for i in pat], "trt": ["stim" if t else "ctrl" for t in trt]}, index=[f"S{i}" for i in range(2 * B)])
+    df = pd.DataFrame(Y, index=meta.index, columns=[f"g{i}" for i in range(G)])
+    rc = isocline.bulk(df, meta, "~ trt", "trt[T.stim]", block="patient", backend="cpp")
+    rn = isocline.bulk(df, meta, "~ trt", "trt[T.stim]", block="patient", backend="numpy")
+    dp = np.abs(rc.table["pval"].values - rn.table["pval"].values)
+    assert float(dp[:500].max()) < 1e-7, f"Fully expressed C++/NumPy gap {dp[:500].max()}"
+    assert float(dp[500:].max()) < 5e-3, f"Restricted-gene C++/NumPy gap {dp[500:].max()}"
+    assert rc.diagnostics["kappa4_donor"] < 0.25, f"Partial-zero-block genes inflated kappa4={rc.diagnostics['kappa4_donor']}"
+    assert rc.diagnostics["d0_global"] < 99.0
+
+
+def test_joint_stratum_q2_order_invariance_unbalanced_kurtosis_and_nonorth_contrast():
+    """Regression test (v0.3.1 D2/D3/R3): q>1 joint-stratum F-test is invariant to contrast column
+    order, unbalanced Gaussian donor designs yield near-zero kappa4 with Bell-McCaffrey calibration,
+    and non-orthogonal numeric q=2 contrasts succeed cleanly."""
+    def _sim(seed, cond_list, K_str=3, G=500, ncell=20):
+        rng = np.random.default_rng(seed)
+        S = len(cond_list)
+        sig = np.exp(rng.normal(-1.8, 0.5, G))
+        u = rng.normal(0.0, 1.0, (S, G)) * sig[None, :]
+        d = np.repeat(np.arange(S), K_str * ncell)
+        k = np.tile(np.repeat(np.arange(K_str), ncell), S)
+        lr = rng.normal(-5.2, 0.5, G)[None, :] + u[d]
+        r = np.exp(lr)
+        Y = sp.csr_matrix(rng.poisson(1500.0 * r / (r.sum(1, keepdims=True) + 3.0)).astype(float))
+        obs = pd.DataFrame({"sample": [f"S{i}" for i in d], "cond": [cond_list[i] for i in d], "stratum": [f"K{i}" for i in k]})
+        return ad.AnnData(X=Y, obs=obs)
+
+    # 1. q=2 contrast column order invariance (D2) + non-orthogonal numeric contrast (R3)
+    ad3 = _sim(935, ["a"] * 4 + ["b"] * 4 + ["c"] * 4)
+    r_fwd = isocline.de(ad3, "sample", "~ cond", ["cond[T.b]", "cond[T.c]"], strata_key="stratum", backend="cpp")
+    r_rev = isocline.de(ad3, "sample", "~ cond", ["cond[T.c]", "cond[T.b]"], strata_key="stratum", backend="cpp")
+    assert float(np.max(np.abs(r_fwd.table["pval"].values - r_rev.table["pval"].values))) < 1e-8
+    r_no = isocline.de(ad3, "sample", "~ cond", [[0.0, 2.0, 1.0], [0.0, 1.0, 2.0]], strata_key="stratum", backend="cpp")
+    assert np.all(np.isfinite(r_no.table["pval"].values))
+
+    # 2. Unbalanced 3v9 Gaussian donors: kappa4 near 0 (not inflated by 1/n_group^2!) and calibrated FPR
+    ad_unb = _sim(936, ["a"] * 3 + ["b"] * 9)
+    r_unb = isocline.de(ad_unb, "sample", "~ cond", "cond[T.b]", strata_key="stratum", backend="cpp")
+    assert r_unb.diagnostics["kappa4_donor"] < 0.35, f"Design imbalance inflated kappa4={r_unb.diagnostics['kappa4_donor']}"
+    assert float((r_unb.table["pval_global"].values < 0.05).mean()) < 0.09
+    assert int((r_unb.table["padj"].values < 0.05).sum()) <= 2
+
+
+def test_nuisance_covariate_rescale_and_q2_contrast_unit_invariance():
+    """Regression tests (v0.3.1): small-valued nuisance covariates (e.g. 1e-9 molar dose) are never
+    silently dropped by block-SVD rank thresholding, and q>=2 joint-stratum p-values are invariant
+    to contrast column units (e.g. age in centuries vs years)."""
+    rng = np.random.default_rng(937)
+    S, K_str, ncell, G = 12, 3, 20, 250
+    cond = ["a"] * 6 + ["b"] * 6
+    x_cov = rng.normal(0.0, 1.0, S)
+    age_yr = rng.uniform(25.0, 75.0, S)
+    d = np.repeat(np.arange(S), K_str * ncell)
+    k = np.tile(np.repeat(np.arange(K_str), ncell), S)
+    sig = np.exp(rng.normal(-2.0, 0.4, G))
+    u = rng.normal(0.0, 1.0, (S, G)) * sig[None, :]
+    x_eff = np.zeros(G); x_eff[:40] = 0.8
+    lr = rng.normal(-5.2, 0.5, G)[None, :] + np.outer(x_cov, x_eff)[d] + u[d]
+    r = np.exp(lr)
+    Y = sp.csr_matrix(rng.poisson(1500.0 * r / (r.sum(1, keepdims=True) + 3.0)).astype(float))
+
+    # 1. Nuisance covariate scaled by 1e-9 must match unscaled to < 1e-7
+    obs1 = pd.DataFrame({"s": [f"S{i}" for i in d], "cond": [cond[i] for i in d], "x": x_cov[d], "st": [f"K{i}" for i in k]})
+    obs2 = obs1.copy(); obs2["x"] = obs1["x"] * 1e-9
+    r1 = isocline.de(ad.AnnData(X=Y, obs=obs1), "s", "~ x + cond", "cond[T.b]", strata_key="st", backend="cpp")
+    r2 = isocline.de(ad.AnnData(X=Y, obs=obs2), "s", "~ x + cond", "cond[T.b]", strata_key="st", backend="cpp")
+    assert float(np.max(np.abs(r1.table["pval"].values - r2.table["pval"].values))) < 1e-7
+
+    # 2. q=2 contrast [age, cond] must be invariant to age in years vs centuries (< 1e-7)
+    obsa = pd.DataFrame({"s": [f"S{i}" for i in d], "cond": [cond[i] for i in d], "age": age_yr[d], "st": [f"K{i}" for i in k]})
+    obsb = obsa.copy(); obsb["age"] = obsa["age"] / 100.0
+    ra = isocline.de(ad.AnnData(X=Y, obs=obsa), "s", "~ age + cond", ["age", "cond[T.b]"], strata_key="st", backend="cpp")
+    rb = isocline.de(ad.AnnData(X=Y, obs=obsb), "s", "~ age + cond", ["age", "cond[T.b]"], strata_key="st", backend="cpp")
+    assert float(np.max(np.abs(ra.table["pval"].values - rb.table["pval"].values))) < 1e-7
+
+
+def test_block_schur_strict_parity_on_nonzero_blocks():
+    """Regression test (v0.3.1): when all blocks are expressed (zero all-zero blocks), block='patient'
+    matches explicit '+ patient' to < 1e-8 on p-values."""
+    rng = np.random.default_rng(938)
+    B, G = 8, 200; D = 2 * B
+    pat = np.repeat([f"P{i}" for i in range(B)], 2)
+    trt = np.tile(["ctrl", "trt"], B)
+    mp = pd.DataFrame({"patient": pat, "trt": pd.Categorical(trt, categories=["ctrl", "trt"])}, index=[f"S{i}" for i in range(D)])
+    Yp = np.maximum(rng.poisson(80.0, (D, G)).astype(np.float64), 2.0)
+    dfp = pd.DataFrame(Yp, index=mp.index)
+    r_fe = isocline.bulk(dfp, mp, "~ patient + trt", "trt[T.trt]", backend="cpp")
+    r_blk = isocline.bulk(dfp, mp, "~ trt", "trt[T.trt]", block="patient", backend="cpp")
+    assert float(np.max(np.abs(r_fe.table["pval"].values - r_blk.table["pval"].values))) < 1e-8

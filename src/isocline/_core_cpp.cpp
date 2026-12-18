@@ -840,54 +840,6 @@ ISOCLINE_API void solve_block_firth_qlf_c(
     double* deltaD_out,       // (G,)
     uint8_t* converged_out    // (G,) or nullptr
 ) {
-    // Precompute block-centered XtX_inv for fast initialization
-    std::vector<int64_t> b_cnt((size_t)B, 0);
-    for (int64_t d = 0; d < D; ++d) b_cnt[(size_t)block_id[d]]++;
-
-    std::vector<double> X_bc((size_t)D * p, 0.0);
-    std::vector<double> b_xm((size_t)B * p, 0.0);
-    for (int64_t d = 0; d < D; ++d) {
-        int b = block_id[d];
-        for (int i = 0; i < p; ++i) b_xm[(size_t)b * p + i] += X[d * p + i];
-    }
-    for (int b = 0; b < B; ++b)
-        if (b_cnt[b] > 0)
-            for (int i = 0; i < p; ++i) b_xm[(size_t)b * p + i] /= (double)b_cnt[b];
-    for (int64_t d = 0; d < D; ++d) {
-        int b = block_id[d];
-        for (int i = 0; i < p; ++i) X_bc[d * p + i] = X[d * p + i] - b_xm[(size_t)b * p + i];
-    }
-    std::vector<double> XtX((size_t)p * p, 0.0), XtX_inv((size_t)p * p, 0.0);
-    for (int64_t d = 0; d < D; ++d)
-        for (int i = 0; i < p; ++i)
-            for (int j = 0; j < p; ++j)
-                XtX[i * p + j] += X_bc[d * p + i] * X_bc[d * p + j];
-    double dummy_ld = 0.0;
-    invert_sym_and_logdet(p, XtX.data(), XtX_inv.data(), dummy_ld);
-
-    std::vector<double> X0_bc((size_t)D * std::max(p0, 1), 0.0);
-    std::vector<double> X0tX0_inv((size_t)std::max(p0, 1) * std::max(p0, 1), 0.0);
-    if (p0 > 0) {
-        std::vector<double> b_x0m((size_t)B * p0, 0.0);
-        for (int64_t d = 0; d < D; ++d) {
-            int b = block_id[d];
-            for (int i = 0; i < p0; ++i) b_x0m[(size_t)b * p0 + i] += X0[d * p0 + i];
-        }
-        for (int b = 0; b < B; ++b)
-            if (b_cnt[b] > 0)
-                for (int i = 0; i < p0; ++i) b_x0m[(size_t)b * p0 + i] /= (double)b_cnt[b];
-        for (int64_t d = 0; d < D; ++d) {
-            int b = block_id[d];
-            for (int i = 0; i < p0; ++i) X0_bc[d * p0 + i] = X0[d * p0 + i] - b_x0m[(size_t)b * p0 + i];
-        }
-        std::vector<double> X0tX0((size_t)p0 * p0, 0.0);
-        for (int64_t d = 0; d < D; ++d)
-            for (int i = 0; i < p0; ++i)
-                for (int j = 0; j < p0; ++j)
-                    X0tX0[i * p0 + j] += X0_bc[d * p0 + i] * X0_bc[d * p0 + j];
-        invert_sym_and_logdet(p0, X0tX0.data(), X0tX0_inv.data(), dummy_ld);
-    }
-
     std::vector<double> logL((size_t)D);
     for (int64_t d = 0; d < D; ++d) logL[d] = std::log(std::max(L[d], 1e-12));
 
@@ -900,40 +852,72 @@ ISOCLINE_API void solve_block_firth_qlf_c(
         std::vector<double> S_full((size_t)p * p), S_inv((size_t)p * p);
         std::vector<double> S_null((size_t)std::max(p0, 1) * std::max(p0, 1)), S_null_inv((size_t)std::max(p0, 1) * std::max(p0, 1));
         std::vector<double> grad_b(p), rhs(p), step_b(p), step_a((size_t)B);
+        std::vector<double> b_csum((size_t)B), b_xm((size_t)B * p), XtX_loc((size_t)p * p), XtX_inv_loc((size_t)p * p);
+        std::vector<int> b_cnt_act((size_t)B);
+        std::vector<uint8_t> blk_act((size_t)B);
+        std::vector<int> act_blks; act_blks.reserve((size_t)B);
+        std::vector<int64_t> act_rows; act_rows.reserve((size_t)D);
 
-        auto run_model = [&](int64_t g, int pf, const double* Xf, const double* Xf_bc, const double* XftXf_inv,
+        auto run_model = [&](int64_t g, int pf, const double* Xf,
                              std::vector<double>& b_vec, bool store_full, double& Dstar_out) -> bool {
-            // Init alpha[b] as block mean of y0, beta from block-centered OLS
-            std::fill(alpha.begin(), alpha.end(), 0.0);
-            for (int64_t d = 0; d < D; ++d) {
+            for (int b : act_blks) { alpha[b] = 0.0; b_cnt_act[b] = 0; }
+            for (int64_t d : act_rows) {
                 double off_dg = offset_dg ? offset_dg[d * G + g] : 0.0;
                 double yd = std::log((C[d * G + g] + 0.5 * k[d]) / std::max(L[d], 1e-12)) - off_dg;
                 y0[d] = yd;
-                alpha[(size_t)block_id[d]] += yd;
+                int b = block_id[d];
+                alpha[b] += yd;
+                b_cnt_act[b] += 1;
             }
-            for (int b = 0; b < B; ++b)
-                if (b_cnt[b] > 0) alpha[b] /= (double)b_cnt[b];
+            for (int b : act_blks) {
+                if (b_cnt_act[b] > 0) alpha[b] /= (double)b_cnt_act[b];
+            }
             if (pf > 0) {
-                for (int i = 0; i < pf; ++i) {
-                    double s = 0.0;
-                    for (int64_t d = 0; d < D; ++d) s += Xf_bc[d * pf + i] * (y0[d] - alpha[(size_t)block_id[d]]);
-                    rhs[i] = s;
+                for (int b : act_blks)
+                    for (int i = 0; i < pf; ++i) b_xm[(size_t)b * pf + i] = 0.0;
+                for (int64_t d : act_rows) {
+                    int b = block_id[d];
+                    for (int i = 0; i < pf; ++i) b_xm[(size_t)b * pf + i] += Xf[d * pf + i];
                 }
+                for (int b : act_blks)
+                    if (b_cnt_act[b] > 0)
+                        for (int i = 0; i < pf; ++i) b_xm[(size_t)b * pf + i] /= (double)b_cnt_act[b];
+                std::fill(XtX_loc.begin(), XtX_loc.begin() + pf * pf, 0.0);
+                std::fill(rhs.begin(), rhs.begin() + pf, 0.0);
+                for (int64_t d : act_rows) {
+                    int b = block_id[d];
+                    double yc = y0[d] - alpha[b];
+                    for (int i = 0; i < pf; ++i) {
+                        double xi = Xf[d * pf + i] - b_xm[(size_t)b * pf + i];
+                        rhs[i] += xi * yc;
+                        for (int j = 0; j <= i; ++j) {
+                            double xj = Xf[d * pf + j] - b_xm[(size_t)b * pf + j];
+                            XtX_loc[i * pf + j] += xi * xj;
+                        }
+                    }
+                }
+                for (int i = 0; i < pf; ++i)
+                    for (int j = 0; j < i; ++j) XtX_loc[j * pf + i] = XtX_loc[i * pf + j];
+                double d_ld = 0.0;
+                invert_sym_and_logdet(pf, XtX_loc.data(), XtX_inv_loc.data(), d_ld);
                 for (int i = 0; i < pf; ++i) {
                     double s = 0.0;
-                    for (int j = 0; j < pf; ++j) s += XftXf_inv[i * pf + j] * rhs[j];
-                    b_vec[i] = s;
+                    for (int j = 0; j < pf; ++j) s += XtX_inv_loc[i * pf + j] * rhs[j];
+                    b_vec[i] = std::clamp(s, -10.0, 10.0);
                 }
             }
 
             double ld_S = 0.0;
             bool conv = false;
             for (int it = 0; it < max_iter; ++it) {
-                std::fill(A_b.begin(), A_b.end(), 0.0);
-                std::fill(xbar_full.begin(), xbar_full.end(), 0.0);
-                if (pf > 0 && pf < p) std::fill(xbar_null.begin(), xbar_null.end(), 0.0);
+                for (int b : act_blks) {
+                    A_b[b] = 0.0;
+                    for (int i = 0; i < p; ++i) xbar_full[(size_t)b * p + i] = 0.0;
+                    if (pf > 0 && pf < p)
+                        for (int i = 0; i < pf; ++i) xbar_null[(size_t)b * pf + i] = 0.0;
+                }
 
-                for (int64_t d = 0; d < D; ++d) {
+                for (int64_t d : act_rows) {
                     int b = block_id[d];
                     double eta = logL[d] + (offset_dg ? offset_dg[d * G + g] : 0.0) + alpha[b];
                     for (int i = 0; i < pf; ++i) eta += Xf[d * pf + i] * b_vec[i];
@@ -949,7 +933,7 @@ ISOCLINE_API void solve_block_firth_qlf_c(
                     if (pf > 0 && pf < p)
                         for (int i = 0; i < pf; ++i) xbar_null[(size_t)b * pf + i] += wd * Xf[d * pf + i];
                 }
-                for (int b = 0; b < B; ++b) {
+                for (int b : act_blks) {
                     A_b[b] = std::max(A_b[b], 1e-15);
                     double invA = 1.0 / A_b[b];
                     for (int i = 0; i < p; ++i) xbar_full[(size_t)b * p + i] *= invA;
@@ -959,13 +943,10 @@ ISOCLINE_API void solve_block_firth_qlf_c(
 
                 std::fill(S_full.begin(), S_full.end(), 0.0);
                 if (pf > 0 && pf < p) std::fill(S_null.begin(), S_null.end(), 0.0);
-                for (int64_t d = 0; d < D; ++d) {
+                for (int64_t d : act_rows) {
                     int b = block_id[d];
                     double wd = w[d];
-                    for (int i = 0; i < p; ++i) {
-                        double xti = X[d * p + i] - xbar_full[(size_t)b * p + i];
-                        xt_full[d * p + i] = xti;
-                    }
+                    for (int i = 0; i < p; ++i) xt_full[d * p + i] = X[d * p + i] - xbar_full[(size_t)b * p + i];
                     for (int i = 0; i < p; ++i) {
                         double xi = xt_full[d * p + i] * wd;
                         for (int j = 0; j <= i; ++j) S_full[i * p + j] += xi * xt_full[d * p + j];
@@ -991,9 +972,9 @@ ISOCLINE_API void solve_block_firth_qlf_c(
                     Sfit_inv = S_null_inv.data();
                 }
 
-                std::fill(sum_sc_b.begin(), sum_sc_b.end(), 0.0);
+                for (int b : act_blks) { sum_sc_b[b] = 0.0; sum_wxb_b[b] = 0.0; }
                 std::fill(grad_b.begin(), grad_b.begin() + pf, 0.0);
-                for (int64_t d = 0; d < D; ++d) {
+                for (int64_t d : act_rows) {
                     int b = block_id[d];
                     double qf = 0.0;
                     for (int i = 0; i < p; ++i) {
@@ -1021,16 +1002,15 @@ ISOCLINE_API void solve_block_firth_qlf_c(
                     step_b[i] = s;
                     max_s = std::max(max_s, std::abs(s));
                 }
-                std::fill(sum_wxb_b.begin(), sum_wxb_b.end(), 0.0);
                 if (pf > 0) {
-                    for (int64_t d = 0; d < D; ++d) {
+                    for (int64_t d : act_rows) {
                         double xbs = 0.0;
                         for (int i = 0; i < pf; ++i) xbs += Xf[d * pf + i] * step_b[i];
                         sum_wxb_b[(size_t)block_id[d]] += w[d] * xbs;
                     }
                 }
                 double max_a = 0.0;
-                for (int b = 0; b < B; ++b) {
+                for (int b : act_blks) {
                     double sa = (sum_sc_b[b] - sum_wxb_b[b]) / A_b[b];
                     step_a[b] = sa;
                     max_a = std::max(max_a, std::abs(sa));
@@ -1038,15 +1018,26 @@ ISOCLINE_API void solve_block_firth_qlf_c(
                 double m_tot = std::max(max_s, max_a);
                 double damp = (m_tot > 2.0) ? (2.0 / m_tot) : 1.0;
                 for (int i = 0; i < pf; ++i) b_vec[i] += step_b[i] * damp;
-                for (int b = 0; b < B; ++b) alpha[b] += step_a[b] * damp;
-                if (m_tot * damp < 1e-10) { conv = true; break; }
+                for (int b : act_blks) alpha[b] += step_a[b] * damp;
+                if (max_s * damp < 1e-8 && max_a * damp < 1e-7) { conv = true; break; }
             }
 
-            // Final penalized deviance D* = dev_sum - (sum_b log(A_b) + log det(S_full))
-            std::fill(A_b.begin(), A_b.end(), 0.0);
-            std::fill(xbar_full.begin(), xbar_full.end(), 0.0);
+            for (int b : act_blks) {
+                A_b[b] = 0.0;
+                for (int i = 0; i < p; ++i) xbar_full[(size_t)b * p + i] = 0.0;
+            }
+            if (store_full) {
+                for (int64_t d = 0; d < D; ++d) {
+                    if (!blk_act[(size_t)block_id[d]]) {
+                        dev_out[d * G + g] = 0.0;
+                        mu_out[d * G + g] = 0.0;
+                        w_out[d * G + g] = 0.0;
+                        h_out[d * G + g] = 0.0;
+                    }
+                }
+            }
             double dev_sum = 0.0;
-            for (int64_t d = 0; d < D; ++d) {
+            for (int64_t d : act_rows) {
                 int b = block_id[d];
                 double eta = logL[d] + (offset_dg ? offset_dg[d * G + g] : 0.0) + alpha[b];
                 for (int i = 0; i < pf; ++i) eta += Xf[d * pf + i] * b_vec[i];
@@ -1068,14 +1059,14 @@ ISOCLINE_API void solve_block_firth_qlf_c(
                 }
             }
             double sum_logA = 0.0;
-            for (int b = 0; b < B; ++b) {
+            for (int b : act_blks) {
                 A_b[b] = std::max(A_b[b], 1e-15);
                 sum_logA += std::log(A_b[b]);
                 double invA = 1.0 / A_b[b];
                 for (int i = 0; i < p; ++i) xbar_full[(size_t)b * p + i] *= invA;
             }
             std::fill(S_full.begin(), S_full.end(), 0.0);
-            for (int64_t d = 0; d < D; ++d) {
+            for (int64_t d : act_rows) {
                 int b = block_id[d];
                 for (int i = 0; i < p; ++i) xt_full[d * p + i] = X[d * p + i] - xbar_full[(size_t)b * p + i];
                 for (int i = 0; i < p; ++i) {
@@ -1089,7 +1080,7 @@ ISOCLINE_API void solve_block_firth_qlf_c(
             Dstar_out = dev_sum - (sum_logA + ld_S);
 
             if (store_full) {
-                for (int64_t d = 0; d < D; ++d) {
+                for (int64_t d : act_rows) {
                     int b = block_id[d];
                     double qf = 0.0;
                     for (int i = 0; i < p; ++i) {
@@ -1108,19 +1099,50 @@ ISOCLINE_API void solve_block_firth_qlf_c(
             return conv;
         };
 
-        #pragma omp for schedule(static)
+        #pragma omp for schedule(dynamic, 16)
         for (int64_t g = 0; g < G; ++g) {
+            std::fill(b_csum.begin(), b_csum.end(), 0.0);
+            for (int64_t d = 0; d < D; ++d) {
+                double ow = weights_dg ? std::max(weights_dg[d * G + g], 0.0) : 1.0;
+                if (ow > 0.0) b_csum[(size_t)block_id[d]] += C[d * G + g];
+            }
+            act_blks.clear();
+            for (int b = 0; b < B; ++b) {
+                if (b_csum[b] > 0.0) {
+                    blk_act[b] = 1;
+                    act_blks.push_back(b);
+                } else {
+                    blk_act[b] = 0;
+                }
+            }
+            if (act_blks.empty()) {
+                for (int64_t d = 0; d < D; ++d) {
+                    mu_out[d * G + g] = 0.0; w_out[d * G + g] = 0.0;
+                    h_out[d * G + g] = 0.0; dev_out[d * G + g] = 0.0;
+                }
+                size_t sbase = (size_t)g * (size_t)p * (size_t)p;
+                for (int i = 0; i < p; ++i) {
+                    beta_out[(size_t)i * G + g] = 0.0;
+                    for (int j = 0; j < p; ++j) Sinv_out[sbase + (size_t)i * p + j] = 0.0;
+                }
+                deltaD_out[g] = 0.0;
+                if (converged_out) converged_out[g] = 1;
+                continue;
+            }
+            act_rows.clear();
+            for (int64_t d = 0; d < D; ++d) {
+                if (blk_act[(size_t)block_id[d]]) act_rows.push_back(d);
+            }
+
             double Dstar_full = 0.0, Dstar_null = 0.0;
-            bool cf = run_model(g, p, X, X_bc.data(), XtX_inv.data(), beta, true, Dstar_full);
-            bool cn = run_model(g, p0, X0, X0_bc.data(), X0tX0_inv.data(), beta0, false, Dstar_null);
+            bool cf = run_model(g, p, X, beta, true, Dstar_full);
+            bool cn = run_model(g, p0, X0, beta0, false, Dstar_null);
             deltaD_out[g] = std::max(0.0, Dstar_null - Dstar_full);
             if (converged_out) converged_out[g] = (cf && cn) ? 1 : 0;
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// 3. Unified Exact Continuous NB Expected-Deviance Moments (Zero mu=25 Cliff, Zero Clamps!)
 // ---------------------------------------------------------------------------
 // Exact once-initialized 121 x 91 bicubic-interpolated table over log10(mu) in [-6, 6] x log10(phi) in [-6, 3]
 // populated by nb_exact_deviance_moments (<0.01% E[D], <0.8% summed / <1.7% quadrature V[D] error up to phi=1000)

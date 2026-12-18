@@ -120,7 +120,7 @@ def _load_cpp_lib():
 
     for cxx in compilers:
         cxx_tag = hashlib.sha256(cxx.encode("utf-8")).hexdigest()[:8]
-        cand_so = os.path.join(cache, f"libisocline_v030_{src_hash}_{cxx_tag}.so")
+        cand_so = os.path.join(cache, f"libisocline_v031_{src_hash}_{cxx_tag}.so")
         if os.path.exists(cand_so):
             so_path = cand_so
             break
@@ -463,7 +463,7 @@ def _solve_firth_qlf_cuda(C, L, k, phi, X, X0, max_iter: int = 25, offset_dg=Non
 
 def solve_block_firth_qlf(
     C, L, k, phi, X, X0, block_id: np.ndarray,
-    max_iter: int = 25,
+    max_iter: int = 60,
     offset_dg: np.ndarray | None = None,
     weights_dg: np.ndarray | None = None,
     backend: str = "auto",
@@ -533,40 +533,56 @@ def solve_block_firth_qlf(
     return res
 
 
-def _solve_block_firth_qlf_numpy(C, L, k, phi, X, X0, bid, B, max_iter=25, offset_dg=None, weights_dg=None):
+def _solve_block_firth_qlf_numpy(C, L, k, phi, X, X0, bid, B, max_iter=60, offset_dg=None, weights_dg=None):
     D, G = C.shape
     p = X.shape[1]
     log_L = np.log(np.maximum(L, 1e-12))[:, None]
     off = 0.0 if offset_dg is None else np.asarray(offset_dg, dtype=np.float64)
-    ow = 1.0 if weights_dg is None else np.maximum(np.asarray(weights_dg, dtype=np.float64), 0.0)
+    ow = np.ones((D, G), dtype=np.float64) if weights_dg is None else np.maximum(np.asarray(weights_dg, dtype=np.float64), 0.0)
     y0 = np.log((C + 0.5 * k[:, None]) / np.maximum(L, 1e-12)[:, None]) - off
-    # Indicator matrix B_ind (B, D)
     B_ind = np.zeros((B, D), dtype=np.float64)
     B_ind[bid, np.arange(D)] = 1.0
     b_cnt = np.maximum(B_ind.sum(axis=1, keepdims=True), 1.0)
 
+    blk_csum = B_ind @ np.where(ow > 0.0, C, 0.0)
+    blk_act = (blk_csum > 0.0)
+    blk_act_f = blk_act.astype(np.float64)
+    row_act = blk_act[bid]
+    row_act_f = row_act.astype(np.float64)
+    gene_act = np.any(blk_act, axis=0)
+
     def _run(Xf):
         pf = Xf.shape[1]
-        alpha = (B_ind @ y0) / b_cnt
-        beta = np.linalg.lstsq(Xf, y0 - alpha[bid], rcond=None)[0] if pf > 0 else np.empty((0, G))
-        conv = np.zeros(G, dtype=bool)
+        alpha = np.where(blk_act, (B_ind @ y0) / b_cnt, 0.0)
+        if pf > 0:
+            xbm = (B_ind @ Xf) / b_cnt
+            Xf_bc = Xf - xbm[bid]
+            yc = (y0 - alpha[bid]) * row_act_f
+            XtX_g = np.einsum("dg,di,dj->gij", row_act_f, Xf_bc, Xf_bc, optimize=True)
+            tr_x = np.maximum(1e-12 * np.trace(XtX_g, axis1=1, axis2=2) / pf, 1e-15)
+            XtX_g[:, np.arange(pf), np.arange(pf)] += tr_x[:, None]
+            rhs_g = np.einsum("di,dg->gi", Xf_bc, yc, optimize=True)
+            beta = np.clip(np.linalg.solve(XtX_g, rhs_g[:, :, None])[:, :, 0].T, -10.0, 10.0)
+            beta = np.where(gene_act[None, :], beta, 0.0)
+        else:
+            beta = np.empty((0, G))
+        conv = ~gene_act
         for _ in range(max_iter):
             xb = (Xf @ beta) if pf > 0 else 0.0
             eta = np.clip(log_L + off + alpha[bid] + xb, -25.0, 25.0)
-            mu = np.exp(eta)
+            mu = np.where(row_act, np.exp(eta), 0.0)
             denom = np.maximum(k[:, None] + phi * mu, 1e-12)
-            w = ow * (mu / denom)
-            A_b = np.maximum(B_ind @ w, 1e-15)  # (B, G)
-            # Block-weighted means xbar_full (B, G, p)
+            w = np.where(row_act, ow * (mu / denom), 0.0)
+            A_b = np.maximum(B_ind @ w, 1e-15)
             xbar = np.einsum("bd,dg,di->bgi", B_ind, w, X, optimize=True) / A_b[:, :, None]
-            xt = X[:, None, :] - xbar[bid]  # (D, G, p)
+            xt = X[:, None, :] - xbar[bid]
             S_full = np.einsum("dg,dgi,dgj->gij", w, xt, xt, optimize=True)
             tr_f = np.maximum(1e-12 * np.trace(S_full, axis1=1, axis2=2) / p, 1e-15)
             S_full[:, np.arange(p), np.arange(p)] += tr_f[:, None]
             S_inv = np.linalg.inv(S_full)
             qf = np.einsum("dgi,gij,dgj->dg", xt, S_inv, xt, optimize=True)
-            h_full = np.clip(w / A_b[bid] + w * qf, 0.0, 0.999)
-            sc = ow * ((C - mu) / denom) + 0.5 * h_full * (k[:, None] / denom)
+            h_full = np.where(row_act, np.clip(w / A_b[bid] + w * qf, 0.0, 0.999), 0.0)
+            sc = np.where(row_act, ow * ((C - mu) / denom) + 0.5 * h_full * (k[:, None] / denom), 0.0)
             sum_sc = B_ind @ sc
             if pf > 0:
                 if pf == p:
@@ -586,20 +602,21 @@ def _solve_block_firth_qlf_numpy(C, L, k, phi, X, X0, bid, B, max_iter=25, offse
                 step_b = np.empty((0, G))
                 sum_wxb = 0.0
                 max_s = np.zeros((1, G))
-            step_a = (sum_sc - sum_wxb) / A_b
-            mtot = np.maximum(max_s, np.max(np.abs(step_a), axis=0, keepdims=True))
+            step_a = np.where(blk_act, (sum_sc - sum_wxb) / A_b, 0.0)
+            max_a = np.max(np.abs(step_a), axis=0, keepdims=True)
+            mtot = np.maximum(max_s, max_a)
             damp = np.where(mtot > 2.0, 2.0 / np.maximum(mtot, 1e-12), 1.0)
             if pf > 0:
-                beta = beta + step_b * damp
-            alpha = alpha + step_a * damp
-            conv = (mtot[0] * damp[0]) < 1e-10
+                beta = np.where(gene_act[None, :], beta + step_b * damp, 0.0)
+            alpha = np.where(blk_act, alpha + step_a * damp, 0.0)
+            conv = (~gene_act) | ((max_s[0] * damp[0] < 1e-8) & (max_a[0] * damp[0] < 1e-7))
             if bool(np.all(conv)):
                 break
         xb = (Xf @ beta) if pf > 0 else 0.0
         eta = np.clip(log_L + off + alpha[bid] + xb, -25.0, 25.0)
-        mu = np.exp(eta)
+        mu = np.where(row_act, np.exp(eta), 0.0)
         denom = np.maximum(k[:, None] + phi * mu, 1e-12)
-        w = ow * (mu / denom)
+        w = np.where(row_act, ow * (mu / denom), 0.0)
         A_b = np.maximum(B_ind @ w, 1e-15)
         xbar = np.einsum("bd,dg,di->bgi", B_ind, w, X, optimize=True) / A_b[:, :, None]
         xt = X[:, None, :] - xbar[bid]
@@ -608,21 +625,23 @@ def _solve_block_firth_qlf_numpy(C, L, k, phi, X, X0, bid, B, max_iter=25, offse
         S_full[:, np.arange(p), np.arange(p)] += tr_f[:, None]
         _, ld_S = np.linalg.slogdet(S_full)
         S_inv = np.linalg.inv(S_full)
+        S_inv = np.where(gene_act[:, None, None], S_inv, 0.0)
         qf = np.einsum("dgi,gij,dgj->dg", xt, S_inv, xt, optimize=True)
-        h_full = np.clip(w / A_b[bid] + w * qf, 0.0, 0.999)
-        dev = ow * _nb_quasi_deviance_np(C, mu, k[:, None], phi)
-        Dstar = np.sum(dev, axis=0) - (np.sum(np.log(A_b), axis=0) + ld_S)
+        h_full = np.where(row_act, np.clip(w / A_b[bid] + w * qf, 0.0, 0.999), 0.0)
+        dev = np.where(row_act, ow * _nb_quasi_deviance_np(C, np.maximum(mu, 1e-12), k[:, None], phi), 0.0)
+        sum_logA = np.sum(blk_act_f * np.log(A_b), axis=0)
+        Dstar = np.where(gene_act, np.sum(dev, axis=0) - (sum_logA + ld_S), 0.0)
         return beta, mu, w, h_full, S_inv, dev, Dstar, conv
 
     bf, muf, wf, hf, sinvf, devf, dsf, cf = _run(X)
     _, _, _, _, _, _, ds0, c0 = _run(X0)
     return {
         "beta": bf, "mu": muf, "w": wf, "h": hf, "Finv": sinvf,
-        "dev": devf, "delta_D": np.maximum(0.0, ds0 - dsf), "converged": cf & c0,
+        "dev": devf, "delta_D": np.where(gene_act, np.maximum(0.0, ds0 - dsf), 0.0), "converged": cf & c0,
     }
 
 
-def solve_paired_firth_qlf(Cn, Cp, Ln, Lp, kn, kp, phin, phip, X, X0, max_iter: int = 25, backend: str = "auto"):
+def solve_paired_firth_qlf(Cn, Cp, Ln, Lp, kn, kp, phin, phip, X, X0, max_iter: int = 60, backend: str = "auto"):
     """Exact Block-Schur Paired 2-Pole Firth QLF (delegates cleanly to generalized solve_block_firth_qlf!)."""
     Db, G = Cn.shape
     p = X.shape[1]
