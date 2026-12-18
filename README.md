@@ -2,11 +2,9 @@
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/isocline/blob/main/paper/ISOCLINE.pdf)
 
-https://github.com/user-attachments/assets/77d42478-b831-4df8-a472-26b8a0edb83d
+https://github.com/user-attachments/assets/42aa9c49-63d6-4386-b755-67e4f73e2cb3
 
 **Donor-aware continuous single-cell, mixed/blocked, and bulk RNA-seq differential expression with zero public-API tuning knobs.**
-
-https://github.com/user-attachments/assets/f66d1737-4989-424c-a6bb-e3b7a6f87992
 
 Cell-level DE tests (Wilcoxon, t-test, hurdle models) ignore donor structure and yield 20–82% false positives on donor-shuffled nulls. Global pseudobulk (DESeq2, edgeR, limma-voom) stays calibrated across donors but erases continuous gradients and rare niches without upstream integration and clustering.
 
@@ -115,7 +113,7 @@ False-positive rate on donor-shuffled nulls, with the number of genes at FDR < 0
 
 | Cohort / benchmark | Scale | v0.2.0 | v0.3.1 | Global PB / Cluster PB / In-house hurdle |
 |---|---|---:|---:|---:|
-| Kang 2018 PBMC control, 4 vs 4 (4 splits) | 12,315 × 11,077 | 2.69% (6, split 0) | **2.28% (3–6 / split)** | 5.84% (nominal) / 5.21% (32, split 0) / 23.53% |
+| Kang 2018 PBMC control, 4 vs 4 (4 splits) | 12,315 × 11,077 | 2.69% (6, split 0) | **2.28% (3–6 / split)** | 5.84% (nominal, v0.3.0 split 0) / 5.21% (32, split 0) / 23.53% (v0.3.0 split 0) |
 | Smillie 2019 UC, 30 donors (unintegrated, 1 split) | 235,229 × 17,388 | 3.88% (76) | **4.39% (27)** | 3.20% (0) / — / 80.26% (13,749) |
 | Myocarditis heart, 42 donors (unintegrated, 1 split) | 205,596 × 23,573 | **3.43% (47)** | 11.39% (**29**), 615 s | 27.06% (1,081) / — / 81.56% (19,049) |
 | Heavy-tailed t₃ ZINB null, 3 vs 3 (1 seed) | 3,000 × 2,000 | **2.00% (0)** | **4.35% (0)** | — |
