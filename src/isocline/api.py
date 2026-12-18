@@ -254,12 +254,22 @@ def _deduplicate_names(names: list[str]) -> list[str]:
     if len(names) == len(set(names)):
         return names
     warnings.warn("Duplicate gene names detected in var_names; disambiguating with suffixes for internal tables.", UserWarning, stacklevel=3)
+    used = set(names)
     seen: dict[str, int] = {}
-    out = []
+    out: list[str] = []
     for g in names:
         c = seen.get(g, 0)
-        out.append(g if c == 0 else f"{g}_{c}")
-        seen[g] = c + 1
+        if c == 0:
+            out.append(g)
+            seen[g] = 1
+        else:
+            cand = f"{g}_{c}"
+            while cand in used:
+                c += 1
+                cand = f"{g}_{c}"
+            used.add(cand)
+            out.append(cand)
+            seen[g] = c + 1
     return out
 
 

@@ -615,6 +615,48 @@ def test_compact_cell_isoclines_exact_equivalence():
     assert np.max(np.abs(dense_df.values - comp_df.values[codes])) < 1e-12
 
 
+def test_duplicate_gene_suffix_collision_keeps_original_addressable():
+    """Disambiguating duplicates must skip existing names so cell_isoclines stays unique and exact."""
+    from isocline.api import _deduplicate_names
+
+    with pytest.warns(UserWarning, match="Duplicate gene names"):
+        names = _deduplicate_names(["A", "A", "A_1"])
+    assert names == ["A", "A_2", "A_1"]
+
+    with pytest.warns(UserWarning, match="Duplicate gene names"):
+        names_chain = _deduplicate_names(["A_1", "A", "A", "A_1"])
+    assert names_chain == ["A_1", "A", "A_2", "A_1_1"]
+    assert len(set(names_chain)) == len(names_chain)
+
+    res = isocline.IsoclineResult(
+        table=pd.DataFrame({"gene": names}),
+        stratum_log2fc=pd.DataFrame([[10.0, 20.0, 30.0]], columns=names),
+        _strata=np.array([0, 0]),
+        _valid_strata=np.array([True]),
+    )
+    compact_df, codes = res.cell_isoclines(genes=["A_1"], shrunk=False, compact=True)
+    dense_df = res.cell_isoclines(genes=["A_1"], shrunk=False)
+    np.testing.assert_array_equal(compact_df.to_numpy(), [[30.0]])
+    np.testing.assert_array_equal(dense_df.to_numpy(), compact_df.to_numpy()[codes])
+
+    rng = np.random.default_rng(908)
+    N, D, G = 400, 8, 40
+    Y = sp.csr_matrix(rng.poisson(2.0, (N, G)).astype(np.float64))
+    obs = pd.DataFrame({"d": [f"D{i % D}" for i in range(N)], "c": ["A" if (i % D) < 4 else "B" for i in range(N)]})
+    ad_t = ad.AnnData(X=Y, obs=obs)
+    ad_t.var_names = ["A", "A", "A_1"] + [f"G{i}" for i in range(G - 3)]
+    ad_t.obsm["X_pca"] = rng.standard_normal((N, 4))
+    with pytest.warns(UserWarning, match="Duplicate gene names"):
+        res_de = isocline.de(ad_t, "d", "~ c", "c[T.B]", basis="X_pca", backend="numpy")
+    assert res_de.table["gene"].is_unique
+    assert res_de.stratum_log2fc.columns.is_unique
+    assert res_de.table["gene"].iloc[2] == "A_1"
+    comp_de, codes_de = res_de.cell_isoclines(genes=["A_1"], shrunk=False, compact=True)
+    dense_de = res_de.cell_isoclines(genes=["A_1"], shrunk=False)
+    assert comp_de.shape[1] == 1 and dense_de.shape == (N, 1)
+    assert np.max(np.abs(dense_de.values - comp_de.values[codes_de])) < 1e-12
+
+
 def test_weights_strict_scale_invariance_and_offset_zero_double_counting():
     """Regression test: rescaling weights by c in [0.01..100] leaves pval invariant, and uniform/gene offsets are never double-counted."""
     rng = np.random.default_rng(910)
