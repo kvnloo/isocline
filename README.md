@@ -115,8 +115,8 @@ False-positive rate on donor-shuffled nulls, with the number of genes at FDR < 0
 
 | Cohort / benchmark | Scale | v0.2.0 | v0.3.1 | Global PB / Cluster PB / In-house hurdle |
 |---|---|---:|---:|---:|
-| Kang 2018 PBMC control, 4 vs 4 (4 splits) | 12,315 × 11,077 | 2.69% (6, split 0) | **2.34% (3–6 / split)** | 5.84% (nominal) / 5.21% (32, split 0) / 23.53% |
-| Smillie 2019 UC, 30 donors (unintegrated, 1 split) | 235,229 × 17,388 | 3.88% (76) | **4.47% (27)** | 3.20% (0) / — / 80.26% (13,749) |
+| Kang 2018 PBMC control, 4 vs 4 (4 splits) | 12,315 × 11,077 | 2.69% (6, split 0) | **2.28% (3–6 / split)** | 5.84% (nominal) / 5.21% (32, split 0) / 23.53% |
+| Smillie 2019 UC, 30 donors (unintegrated, 1 split) | 235,229 × 17,388 | 3.88% (76) | **4.39% (27)** | 3.20% (0) / — / 80.26% (13,749) |
 | Myocarditis heart, 42 donors (unintegrated, 1 split) | 205,596 × 23,573 | **3.43% (47)** | 11.39% (**29**), 615 s | 27.06% (1,081) / — / 81.56% (19,049) |
 | Heavy-tailed t₃ ZINB null, 3 vs 3 (1 seed) | 3,000 × 2,000 | **2.00% (0)** | **4.35% (0)** | — |
 | Composition-only gradient null, 21 seeds | 3,600 × 600 | med 0/60 (max 60) | **med 0/60 (max 1)** | — |
@@ -191,7 +191,7 @@ Figures 1–3 show v0.1.1 provenance plots; v0.2.0 and v0.3.1 numbers are in the
 
 1. **Random-intercept scope:** the exchangeable Fuller–Battese GLS Wald model assumes equal within-block correlation across replicates of a donor (`block="donor"`), like `limma::duplicateCorrelation`, rather than nested random slopes.
 2. **All-zero block exclusion vs explicit `+ patient`:** in v0.3.1, `block="patient"` excludes all-zero patient blocks per gene (zero conditional likelihood), whereas explicit `+ patient` keeps Firth pseudo-counts on empty blocks, so sparse patient-restricted genes intentionally differ between the two.
-3. **Unintegrated clinical biopsies:** single-split null checks are shown for Smillie UC (4.47%, 27 FDR) and Myocarditis; Kang control reports 4 random 4v4 donor splits (mean 2.34%, 3–6 FDR/split).
+3. **Unintegrated clinical biopsies:** single-split null checks are shown for Smillie UC (4.39%, 27 FDR) and Myocarditis; Kang control reports 4 random 4v4 donor splits (mean 2.28%, 3–6 FDR/split).
 4. **Within-stratum curvature:** on extreme confounded gradients (slope 1.5 with strong composition shift), piecewise-constant strata leave 44/50 gradient-null FDR calls (v0.3.0; background null FPR 9.0%).
 5. **50M-cell and CUDA scope:** 5.43 GB (K = 36) profiles the accumulator and 3-pass PCA on a repeated 100k CSR template; end-to-end `isocline.de()` ran live up to 10M cells (5.02 GB). `backend="cuda"` accelerates only `solve_firth_qlf`.
 6. **Numerical safeguards:** `eta in [-25, 25]`, leverage `h in [0, 0.999]`, `df_eff >= 0.5`, IRLS `max_iter = 25` (60 for block-Schur, step tol 1e-8 / 1e-7), SQUAREM `max_cycles = 20`, 121 × 91 NB moment table (`log10(mu) in [-6, 6]`, `log10(phi) in [-6, 3]`), non-integer check stride 64 (> 5% warning).
