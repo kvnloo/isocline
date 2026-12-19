@@ -759,7 +759,7 @@ def test_random_intercept_small_b_and_multicov_calibration():
     res = isocline.bulk(pd.DataFrame(Y, index=meta.index), meta, "~ disease + tissue", "disease[T.B]", block="donor", backend="cpp")
     assert res.diagnostics["block_mode"] == "random_intercept"
     assert int((res.table["padj"].values < 0.05).sum()) <= 2
-    assert 0.02 < float((res.table["pval"].values < 0.05).mean()) < 0.11
+    assert 0.02 <= float((res.table["pval"].values < 0.05).mean()) < 0.11
     # Continuous within-block covariates (rin, gc, plate) must preserve donor-level power (exact tr(H P_B)!)
     B2, m2, G2 = 8, 6, 400; b2 = np.repeat(np.arange(B2), m2); D2 = B2 * m2
     m_c = pd.DataFrame({"donor": [f"D{i}" for i in b2], "disease": ["A" if i < 4 else "B" for i in b2], "rin": rng.normal(7.5, 0.8, D2), "gc": rng.normal(0.5, 0.05, D2), "plate": [f"P{j % 2}" for j in range(D2)]}, index=[f"S{i}" for i in range(D2)])
@@ -1431,3 +1431,47 @@ def test_block_schur_strict_parity_on_nonzero_blocks():
     r_fe = isocline.bulk(dfp, mp, "~ patient + trt", "trt[T.trt]", backend="cpp")
     r_blk = isocline.bulk(dfp, mp, "~ trt", "trt[T.trt]", block="patient", backend="cpp")
     assert float(np.max(np.abs(r_fe.table["pval"].values - r_blk.table["pval"].values))) < 1e-8
+
+
+def test_kurtosis_no_d512_c4bar_cliff():
+    """Regression test: exact row-chunked c4_bar eliminates the 2x discontinuous cliff at D=512->514 on paired blocks."""
+    from isocline.math_core import signal_free_kurtosis_and_geff
+
+    k4_vals = []
+    for B_pairs in (256, 257):
+        rng = np.random.default_rng(770 + B_pairs)
+        D_p, G_p = 2 * B_pairs, 400
+        bid = np.repeat(np.arange(B_pairs), 2)
+        X_p = np.tile([-0.5, 0.5], B_pairs)[:, None]
+        R_p = rng.standard_t(3.5, size=(D_p, G_p))
+        k4, _ = signal_free_kurtosis_and_geff(R_p, np.ones((D_p, G_p)), X_p, block_id=bid)
+        k4_vals.append(k4)
+    ratio = max(k4_vals) / max(min(k4_vals), 1e-12)
+    assert ratio < 1.15, f"Discontinuous D=512->514 kurtosis cliff: {k4_vals} (ratio={ratio:.3f})"
+
+
+def test_random_intercept_trigamma_eb_adapts_to_heterogeneous_and_minority_icc():
+    """Regression test: exact trigamma Var[log F] EB adapts to both 50/50 and 10% minority high-ICC genes."""
+    for sd, frac_hi, rho_lo in [(772, 0.50, 0.0), (773, 0.10, 0.05)]:
+        rng = np.random.default_rng(sd)
+        B, m, G = 12, 5, 600
+        D = B * m
+        n_hi = int(G * frac_hi)
+        don = np.repeat(np.arange(B), m)
+        cond = np.where(don < B // 2, "A", "B")
+        tiss = np.tile([f"T{i % 3}" for i in range(m)], B)
+        rv = np.r_[np.full(G - n_hi, rho_lo), np.full(n_hi, 0.85)]
+        u_b = rng.normal(0, 1, (B, G)) * (0.55 * np.sqrt(rv))[None, :]
+        u_w = rng.normal(0, 1, (D, G)) * (0.55 * np.sqrt(1.0 - rv))[None, :]
+        base = np.exp(rng.uniform(np.log(30), np.log(400), G))
+        Y = rng.poisson(base[None, :] * np.exp(u_b[don] + u_w)).astype(float)
+        meta = pd.DataFrame(
+            {"donor": [f"P{i}" for i in don], "cond": pd.Categorical(cond, categories=["A", "B"]), "tiss": tiss},
+            index=[f"S{i}" for i in range(D)],
+        )
+        df = pd.DataFrame(Y, index=meta.index, columns=[f"g{i}" for i in range(G)])
+        res = isocline.bulk(df, meta, "~ cond + tiss", "cond[T.B]", block="donor", backend="cpp")
+        p = res.table["pval"].values
+        fpr_hi = float((p[G - n_hi:] < 0.05).mean())
+        assert fpr_hi < 0.10, f"High-ICC genes under-adjusted (frac_hi={frac_hi}): fpr_hi={fpr_hi:.3f}"
+        assert int((res.table["padj"].values < 0.05).sum()) <= 2

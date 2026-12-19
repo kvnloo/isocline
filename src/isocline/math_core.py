@@ -770,25 +770,12 @@ def signal_free_kurtosis_and_geff(
         u4_mean = np.sum((U ** 4) * w_val, axis=0) / n_act_g
         gene_m4 = u4_mean / np.maximum(u2_mean ** 2, 1e-24)
 
-    # Exact identity: c_frob2 = sum_{i,j} P_perp[i,j]^2 / (diag_p[i] * diag_p[j])
-    # Since P_perp = I - H:
-    #   diag terms (i==j): sum_i (1 - h_i)^2 / diag_p_i^2 = D
-    #   off-diag terms: sum_{i!=j} H_ij^2 / (diag_p_i * diag_p_j) = ||M M^T||_F^2 - sum_i h_i^2 / diag_p_i^2
-    #   where M = Q_w / sqrt(diag_p)[:, None] -> ||M M^T||_F^2 = ||M^T M||_F^2 in O(D * p^2)!!
-    if block_id is not None and D <= 512:
-        # Exact H = H_blk + Q_w Q_w^T in O(D^2) for small/moderate D
-        P_p = np.eye(D) - Q_w @ Q_w.T
-        for bi in range(B):
-            idx_b = np.where(bid == bi)[0]
-            sv_b = sw[idx_b] / np.sqrt(wb_sum[bi])
-            P_p[np.ix_(idx_b, idx_b)] -= np.outer(sv_b, sv_b)
-        c_frob2 = float(np.sum((P_p ** 2) / np.outer(diag_p, diag_p)))
-        c4_bar = max(float(np.mean(np.sum(P_p ** 4, axis=1) / (diag_p ** 2))), 1e-6)
-    elif block_id is not None:
-        # Exact O(D) block + O(D*p^2) orthogonal projection Frobenius norm (zero D x D matrix!)
-        M = Q_w / np.sqrt(diag_p)[:, None]
-        MtM = M.T @ M
-        # Sum of H_blk[i,j]^2 / (diag_p_i * diag_p_j) within blocks = sum_b (sum_{i in b} h_blk_i / diag_p_i)^2
+    # Exact unified O(D * p^2) c_frob2 = sum_{i,j} P_perp[i,j]^2 / (diag_p[i] * diag_p[j])
+    # and exact row-chunked (blk=256) c4_bar = mean_i(sum_j P_perp[i,j]^4 / diag_p[i]^2) for ALL D
+    # (zero D <= 512 size switch and O(blk * D) memory).
+    M = Q_w / np.sqrt(diag_p)[:, None]
+    MtM = M.T @ M
+    if block_id is not None:
         b_tr = np.bincount(bid, weights=h_blk / diag_p, minlength=B)
         b_cross = np.zeros((B, p), dtype=np.float64)
         np.add.at(b_cross, bid, Q_w * (np.sqrt(h_blk) / diag_p)[:, None])
@@ -796,16 +783,28 @@ def signal_free_kurtosis_and_geff(
             D - np.sum((h_w ** 2) / (diag_p ** 2))
             + np.sum(MtM * MtM) + np.sum(b_tr ** 2) + 2.0 * np.sum(b_cross * b_cross)
         )
-        c4_bar = max(float(np.mean(diag_p ** 2)), 1e-6)
     else:
-        M = Q_w / np.sqrt(diag_p)[:, None]
-        MtM = M.T @ M
         c_frob2 = float(D - np.sum((h_w ** 2) / (diag_p ** 2)) + np.sum(MtM * MtM))
-        if D <= 512:
-            P_p = np.eye(D) - Q_w @ Q_w.T
-            c4_bar = max(float(np.mean(np.sum(P_p ** 4, axis=1) / (diag_p ** 2))), 1e-6)
-        else:
-            c4_bar = max(float(np.mean(diag_p ** 2)), 1e-6)
+
+    c4_sum = 0.0
+    blk_c4 = 256
+    if block_id is not None:
+        sv_all = sw / np.sqrt(wb_sum[bid])
+        # Group row indices per block once in O(D) for exact within-block H_blk subtraction
+        order_b = np.argsort(bid, kind="mergesort")
+        bid_s = bid[order_b]
+        b_starts = np.searchsorted(bid_s, np.arange(B), side="left")
+        b_ends = np.searchsorted(bid_s, np.arange(B), side="right")
+    for s in range(0, D, blk_c4):
+        e = min(s + blk_c4, D)
+        P_blk = -(Q_w[s:e] @ Q_w.T)
+        P_blk[np.arange(e - s), np.arange(s, e)] += 1.0
+        if block_id is not None:
+            for loc_i, bi in enumerate(bid[s:e]):
+                cols_b = order_b[b_starts[bi]:b_ends[bi]]
+                P_blk[loc_i, cols_b] -= sv_all[s + loc_i] * sv_all[cols_b]
+        c4_sum += float(np.sum(np.sum(P_blk ** 4, axis=1) / (diag_p[s:e] ** 2)))
+    c4_bar = max(c4_sum / float(D), 1e-6)
     m4_gauss = 3.0 * (D * D) / (D * D + 2.0 * c_frob2)
 
     # Weight per-gene residual kurtosis by smooth continuous-count weight mu^2/(mu^2+25) (shared with
@@ -1212,7 +1211,18 @@ def _estimate_block_random_intercept_var_infl(
     # Fisher-z EB moderation toward unbiased pooled consensus rho_med (shrinking strongly when df_between is small!)
     z_rho = np.arctanh(np.clip(rho_raw, 0.0, 0.95))
     z_med = float(np.arctanh(rho_med))
-    w_eb = float(df_between) / (float(df_between) + 20.0)
+    # Exact trigamma Empirical-Bayes shrinkage weight: under constant ICC with balanced Gaussian
+    # residuals, Var[log(MS_between / MS_within)] = polygamma(1, df_b/2) + polygamma(1, df_w/2).
+    # Excess cross-gene variance measures true ICC heterogeneity (including minority high-ICC genes)
+    # with zero quantile or pseudocount tuning constants.
+    valid_f = (ms_between > 1e-12) & (ms_within > 1e-12)
+    if int(np.sum(valid_f)) >= 4:
+        log_f = np.log(ms_between[valid_f] / ms_within[valid_f])
+        v_obs = float(np.var(log_f, ddof=1))
+        v_samp = float(special.polygamma(1, 0.5 * df_between) + special.polygamma(1, 0.5 * df_within))
+        w_eb = max(0.0, v_obs - v_samp) / max(v_obs, v_samp, 1e-12)
+    else:
+        w_eb = 0.0
     rho_g = np.clip(np.tanh(w_eb * z_rho + (1.0 - w_eb) * z_med), 0.0, 0.95)
 
     # Exact WLS sandwich variance inflation using true influence A[g, i, d] = (Finv_c[g] @ X^T)[i, d] * sqrt(w[d, g]):

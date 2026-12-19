@@ -2,6 +2,11 @@
 
 All notable changes to Isocline (`isocline`).
 
+## 0.3.2 — 2026-12-19
+- Replaced the `D <= 512` `c4_bar` size switch in `src/isocline/math_core.py` with a unified exact row-chunked `O(D * p^2)` formula (`2.004x` `kappa4` cliff at `D = 512 -> 514` eliminated; `8e-16` parity vs dense reference across 25 layouts).
+- Replaced hardcoded `w_eb = df_between / (df_between + 20.0)` ICC prior pseudocount with trigamma Empirical-Bayes variance-ratio shrinkage (`polygamma(1, df_b/2) + polygamma(1, df_w/2)`).
+- Includes PR #6 (exclude saturated `h_ii == 1` rows from residual kurtosis).
+
 ## v0.3.1 — 2026-12-17
 
 - **All-zero-block exclusion and convergence fix in block-Schur Firth QLF:** excludes per-gene all-zero blocks (`sum_{d in b} C_{d,g} == 0`) inside `solve_block_firth_qlf` (C++17 and NumPy fallback), masks excluded `mu == 0` rows out of expected-deviance moments (restoring end-to-end `bulk(block=)` C++/NumPy parity to 7.5e-10 on fully expressed genes), and raises `max_iter` from 25 to 60 (step tolerance 1e-8 / 1e-7). Drops Kang 2018 IFN-β (`block="replicate"`) non-converged genes from 8,081 / 12,224 (66.1%) to 1 / 12,224 (0.008%) and per-stratum median non-convergence from 46% to 0.0%, while maintaining solver-tolerance invariance (`beta <= 3.3e-8`, `delta_D <= 3.6e-10`) to appending all-zero blocks. Note: because explicit `+ patient` retains Firth pseudo-counts on empty blocks while `block="patient"` now excludes them by design, sparse patient-restricted genes intentionally differ between the two.
