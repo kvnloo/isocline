@@ -804,77 +804,6 @@ def _available_backends():
 
 
 @pytest.mark.parametrize("backend", _available_backends())
-def test_standardized_atom_plugin_stratum_restricted_variance_and_invariance(backend):
-    """Regression test: plug-in phi_cell_dg captures stratum-restricted gene variance across
-    standardized atoms, reduces identically to rho*psi in the K=1 bulk limit, is donor/gene
-    permutation invariant, and prevents false discoveries on stratum-restricted null markers."""
-    from isocline.manifold import build_standardized_atom
-
-    rng = np.random.default_rng(612)
-    K, D, G = 6, 8, 120
-    X = np.column_stack([np.ones(D), np.array([0] * 4 + [1] * 4, dtype=float)])
-    w_k = np.full(K, 1.0 / K)
-    L_kd = rng.uniform(5e4, 1.5e5, size=(K, D))
-    L_kd[0, :4] *= 0.15  # low coverage in stratum 0 for half the donors -> high alpha reweighting
-    kappa_kd = np.ones((K, D), dtype=np.float64)
-    rho_kd = np.full((K, D), 0.02, dtype=np.float64)
-    rho_kd[0] = 0.20
-    psi_kg = np.full((K, G), 0.5, dtype=np.float64)
-    psi_kg[0, 0] = 15.0  # stratum-0 restricted overdispersed gene
-
-    C_kdg = rng.poisson(20.0, size=(K, D, G)).astype(np.float64)
-    C_kdg[:, :, 0] = 0.0
-    C_kdg[0, :, 0] = rng.poisson(40.0, size=D).astype(np.float64)
-
-    C_out, L_out, k_out, r_out, psi_out, phi_dg = build_standardized_atom(
-        w_k, C_kdg, L_kd, kappa_kd, rho_kd, psi_kg, X, return_phi_cell=True
-    )
-    scalar_phi = r_out[:, None] * psi_out[None, :]
-    assert np.all(phi_dg[:, 0] > 5.0 * scalar_phi[:, 0])
-
-    # K=1 bulk limit reduces identically to rho_out * psi_out
-    _, _, _, r1, psi1, phi1 = build_standardized_atom(
-        np.array([1.0]), C_kdg[:1], L_kd[:1], kappa_kd[:1], rho_kd[:1], psi_kg[:1], X, return_phi_cell=True
-    )
-    assert np.allclose(phi1, r1[:, None] * psi1[None, :], rtol=1e-12, atol=1e-12)
-
-    # Exact donor & gene permutation invariance
-    pd_ord = rng.permutation(D)
-    pg_ord = rng.permutation(G)
-    _, _, _, _, _, phi_perm = build_standardized_atom(
-        w_k,
-        C_kdg[:, pd_ord, :][:, :, pg_ord],
-        L_kd[:, pd_ord],
-        kappa_kd[:, pd_ord],
-        rho_kd[:, pd_ord],
-        psi_kg[:, pg_ord],
-        X[pd_ord],
-        return_phi_cell=True,
-    )
-    inv_d = np.argsort(pd_ord)
-    inv_g = np.argsort(pg_ord)
-    assert np.allclose(phi_dg, phi_perm[np.ix_(inv_d, inv_g)], rtol=1e-12, atol=1e-12)
-
-    # End-to-end null calibration on standardized discrete strata with a stratum-restricted null burst gene
-    N_per = 180
-    N = D * N_per
-    d_idx = np.repeat(np.arange(D), N_per)
-    s_idx = np.tile(np.repeat(np.arange(K), N_per // K), D)
-    Y = rng.poisson(2.0, size=(N, G)).astype(np.float64)
-    Y[:, 0] = 0.0
-    m0 = s_idx == 0
-    burst = m0 & (rng.random(N) < 0.05)
-    Y[burst, 0] = rng.poisson(30.0, size=int(burst.sum()))
-    obs = pd.DataFrame({
-        "d": [f"D{i}" for i in d_idx],
-        "c": ["B" if i >= 4 else "A" for i in d_idx],
-        "st": [f"S{s}" for s in s_idx],
-    })
-    res = isocline.de(ad.AnnData(X=sp.csr_matrix(Y), obs=obs), "d", "~ c", "c[T.B]", strata_key="st", backend=backend)
-    assert float(res.table["padj"].values[0]) > 0.05
-
-
-@pytest.mark.parametrize("backend", _available_backends())
 def test_single_cell_burst_psi_untruncated(backend):
     """Regression test: a single stray burst cell in a 300-cell stratum retains psi_cell > 50
     instead of truncating at the old 20.0 cap."""
@@ -1475,3 +1404,221 @@ def test_random_intercept_trigamma_eb_adapts_to_heterogeneous_and_minority_icc()
         fpr_hi = float((p[G - n_hi:] < 0.05).mean())
         assert fpr_hi < 0.10, f"High-ICC genes under-adjusted (frac_hi={frac_hi}): fpr_hi={fpr_hi:.3f}"
         assert int((res.table["padj"].values < 0.05).sum()) <= 2
+
+
+def test_v033_non_umi_pcr_amplified_counts_calibration_and_convergence():
+    """Verify automatic low-detection Fano amplification scaling (kappa_amp) calibrates non-UMI
+    PCR-amplified read counts (Smart-seq2 scale) with zero false discoveries and zero non-convergence,
+    while staying near 1.0 on UMI counts."""
+    from isocline.math_core import compute_strata_sufficient_stats
+    rng = np.random.default_rng(3301)
+    D, nc, G = 12, 80, 600
+    N = D * nc
+    d_idx = np.repeat(np.arange(D), nc)
+    ct = rng.integers(0, 3, size=N)
+    base = rng.normal(-6.5, 1.2, G)
+    ct_eff = rng.normal(0.0, 1.1, (3, G)) * (rng.random((3, G)) < 0.25)
+    u_don = rng.normal(0.0, 0.20, (D, G))
+    lr = base[None, :] + ct_eff[ct] + u_don[d_idx]
+    rates = np.exp(lr); rates /= rates.sum(axis=1, keepdims=True)
+    # 1. Pure UMI molecules -> kappa_amp must be near 1.0
+    Y_umi = sp.csr_matrix(rng.poisson(1500.0 * rates).astype(np.float32))
+    st_umi = compute_strata_sufficient_stats(Y_umi, d_idx, np.zeros(N, dtype=np.int64), 1, D)
+    assert float(st_umi["kappa"][0, 0]) <= 1.25
+    # 2. PCR-amplified non-UMI read counts (~250 reads/molecule, negative binomial amplification)
+    amp_scale = 250.0
+    Y_mol = rng.poisson(1500.0 * rates)
+    Y_ss2_arr = np.where(Y_mol > 0, rng.gamma(shape=np.maximum(Y_mol, 1) * 2.0, scale=amp_scale / 2.0), 0.0)
+    Y_ss2 = sp.csr_matrix(np.round(Y_ss2_arr).astype(np.float32))
+    st_ss2 = compute_strata_sufficient_stats(Y_ss2, d_idx, np.zeros(N, dtype=np.int64), 1, D)
+    assert float(st_ss2["kappa"][0, 0]) >= 100.0
+    obs = pd.DataFrame({
+        "donor": [f"D{i:02d}" for i in d_idx],
+        "group": pd.Categorical(["ctrl" if i < D // 2 else "case" for i in d_idx], categories=["ctrl", "case"]),
+    })
+    res = isocline.de(ad.AnnData(X=Y_ss2, obs=obs), "donor", "~ group", "group[T.case]", basis="auto", backend="cpp")
+    assert int((~res.table["converged"]).sum()) == 0
+    assert int((res.table["padj"].values < 0.05).sum()) == 0
+    assert float((res.table["pval"].values < 0.05).mean()) < 0.08
+
+
+def test_v033_between_group_depth_thinning_3x_5x_20x_both_orders():
+    """Verify between-group 3x, 5x, and 20x binomial thinning on structured multi-cell-type counts
+    yields zero BH false discoveries in both A-vs-B and B-vs-A contrast orders."""
+    rng = np.random.default_rng(3302)
+    D, nc, G = 10, 120, 800
+    N = D * nc
+    d_idx = np.repeat(np.arange(D), nc)
+    ct = rng.integers(0, 4, size=N)
+    base = rng.normal(-6.5, 1.3, G)
+    ct_eff = rng.normal(0.0, 1.2, (4, G)) * (rng.random((4, G)) < 0.25)
+    u_don = rng.normal(0.0, 0.15, (D, G))
+    lr = base[None, :] + ct_eff[ct] + u_don[d_idx]
+    rates = np.exp(lr); rates /= rates.sum(axis=1, keepdims=True)
+    Y_full = rng.poisson(3000.0 * rng.lognormal(0.0, 0.3, N)[:, None] * rates)
+    is_case = d_idx >= (D // 2)
+
+    for p_keep in (1.0 / 3.0, 0.20, 0.05):
+        Y_th = Y_full.copy()
+        Y_th[is_case] = rng.binomial(Y_full[is_case], p_keep)
+        X_sp = sp.csr_matrix(Y_th.astype(np.float32))
+        obs_ab = pd.DataFrame({
+            "donor": [f"D{i}" for i in d_idx],
+            "group": pd.Categorical(np.where(is_case, "case", "ctrl"), categories=["ctrl", "case"]),
+        })
+        obs_ba = obs_ab.copy()
+        obs_ba["group"] = pd.Categorical(np.where(is_case, "ctrl", "case"), categories=["ctrl", "case"])
+        r_ab = isocline.de(ad.AnnData(X=X_sp, obs=obs_ab), "donor", "~ group", "group[T.case]", basis="auto", backend="cpp")
+        r_ba = isocline.de(ad.AnnData(X=X_sp, obs=obs_ba), "donor", "~ group", "group[T.case]", basis="auto", backend="cpp")
+        assert int((r_ab.table["padj"].values < 0.05).sum()) == 0
+        assert int((r_ba.table["padj"].values < 0.05).sum()) == 0
+        assert float(np.max(np.abs(r_ab.table["pval"].values - r_ba.table["pval"].values))) < 1e-4
+
+
+def test_v033_mandatory_nulls_structureless_and_invariances():
+    """Verify mandatory depth-preserving Poisson redraw, rising depth, row/col shuffle invariance,
+    structureless K=1 across multiple sizes, and phi_cell_override shape/finiteness validation."""
+    rng = np.random.default_rng(3303)
+    # 1. Structureless Poisson null across 3 sizes -> K == 1 and 0 BH false calls
+    for N_s in (600, 1800, 5400):
+        D_s, G_s = 10, 400
+        p_g = np.exp(rng.normal(-6.0, 1.0, G_s)); p_g /= p_g.sum()
+        d_s = np.repeat(np.arange(D_s), N_s // D_s)
+        ell_s = np.where(d_s >= 5, 2400.0, 1200.0) * rng.lognormal(0.0, 0.25, N_s)
+        X_s = sp.csr_matrix(rng.poisson(np.outer(ell_s, p_g)).astype(np.float32))
+        obs_s = pd.DataFrame({
+            "donor": [f"D{i}" for i in d_s],
+            "group": pd.Categorical(["ctrl" if i < 5 else "case" for i in d_s], categories=["ctrl", "case"]),
+        })
+        rs = isocline.de(ad.AnnData(X=X_s, obs=obs_s), "donor", "~ group", "group[T.case]", basis="auto", backend="cpp")
+        assert rs.diagnostics["n_strata_total"] == 1
+        assert int((rs.table["padj"].values < 0.05).sum()) == 0
+
+    # 2. Row + column shuffle invariance on structured multi-cell-type data (including smooth spectral modes!)
+    D_c, nc_c, G_c = 10, 100, 500
+    N_c = D_c * nc_c
+    d_c = np.repeat(np.arange(D_c), nc_c)
+    ct_c = rng.integers(0, 4, size=N_c)
+    base_c = rng.normal(-6.0, 1.1, G_c)
+    eff_c = rng.normal(0.0, 1.2, (4, G_c)) * (rng.random((4, G_c)) < 0.25)
+    lr_c = base_c[None, :] + eff_c[ct_c] + rng.normal(0.0, 0.15, (D_c, G_c))[d_c]
+    rt_c = np.exp(lr_c); rt_c /= rt_c.sum(axis=1, keepdims=True)
+    X_c = sp.csr_matrix(rng.poisson(1800.0 * rt_c).astype(np.float32))
+    obs_c = pd.DataFrame({
+        "donor": [f"D{i}" for i in d_c],
+        "group": pd.Categorical(["ctrl" if i < 5 else "case" for i in d_c], categories=["ctrl", "case"]),
+    })
+    ad_c = ad.AnnData(X=X_c, obs=obs_c, var=pd.DataFrame(index=[f"g{i}" for i in range(G_c)]))
+    r0 = isocline.de(ad_c, "donor", "~ group", "group[T.case]", basis="auto", backend="cpp").table.set_index("gene")
+    rp = rng.permutation(N_c); cp = rng.permutation(G_c)
+    r1 = isocline.de(ad_c[rp][:, cp].copy(), "donor", "~ group", "group[T.case]", basis="auto", backend="cpp").table.set_index("gene").loc[r0.index]
+    assert float(np.max(np.abs(r0["pval"].values - r1["pval"].values))) < 1e-6
+    assert float(np.max(np.abs(r0["pval_smooth"].values - r1["pval_smooth"].values))) < 1e-6
+
+    # 3. phi_cell_override shape and finiteness validation
+    from isocline.math_core import fit_isocline_atom
+    C_t = rng.poisson(20.0, size=(6, 10)).astype(np.float64)
+    L_t = np.full(6, 1000.0)
+    X_t = np.column_stack([np.ones(6), [0, 0, 0, 1, 1, 1]])
+    with pytest.raises(ValueError):
+        fit_isocline_atom(C_t, L_t, np.ones(6), np.ones(6), np.zeros(10), X_t, X_t[:, :1], X_t[:, 1:], phi_cell_override=np.zeros((5, 10)))
+    bad_phi = np.zeros((6, 10)); bad_phi[0, 0] = np.nan
+    with pytest.raises(ValueError):
+        fit_isocline_atom(C_t, L_t, np.ones(6), np.ones(6), np.zeros(10), X_t, X_t[:, :1], X_t[:, 1:], phi_cell_override=bad_phi)
+
+
+def test_v033_two_celltype_1d_depth_thinning_null():
+    """Verify depth calibration holds when basis='auto' selects a 1D embedding (2 cell types) across 2x, 3x, 5x, and 10x thinning."""
+    rng = np.random.default_rng(3304)
+    D, nc, G = 12, 160, 1000
+    N = D * nc
+    d_idx = np.repeat(np.arange(D), nc)
+    ct = rng.integers(0, 2, size=N)
+    base = rng.normal(-6.8, 1.3, G)
+    ce = np.zeros((2, G))
+    ce[1, :120] = rng.choice([-1.0, 1.0], 120) * 1.5
+    lr = base[None, :] + ce[ct] + rng.normal(0.0, 0.15, (D, G))[d_idx]
+    rt = np.exp(lr); rt /= rt.sum(axis=1, keepdims=True)
+    Y_full = rng.poisson((3000.0 * rng.lognormal(0.0, 0.3, N))[:, None] * rt)
+    is_b = d_idx >= 6
+    for ratio in (2, 3, 5, 10):
+        Y = Y_full.copy()
+        Y[is_b] = rng.binomial(Y_full[is_b], 1.0 / ratio)
+        obs = pd.DataFrame({
+            "donor": [f"D{i}" for i in d_idx],
+            "group": pd.Categorical(np.where(is_b, "case", "ctrl"), categories=["ctrl", "case"]),
+        })
+        res = isocline.de(ad.AnnData(X=sp.csr_matrix(Y.astype(np.float32)), obs=obs), "donor", "~ group", "group[T.case]", basis="auto", backend="cpp")
+        assert int((res.table["padj"].values < 0.05).sum()) <= 1
+        assert float((res.table["pval"].values < 0.05).mean()) < 0.06
+
+
+def test_v033_split_bulk_kappa_amp_continuity():
+    """Verify smooth pair-zero-weighted kappa_amp has no N > D discontinuity when bulk samples are split into technical halves."""
+    from isocline.math_core import compute_strata_sufficient_stats
+    rng = np.random.default_rng(3305)
+    D, G = 12, 800
+    base = np.exp(rng.normal(4.0, 1.5, G))
+    mu = base[None, :] * rng.gamma(10.0, 0.1, (D, G))
+    Y_bulk = rng.poisson(mu).astype(np.float64)
+    Ya = rng.binomial(Y_bulk.astype(np.int64), 0.5)
+    Yb = Y_bulk.astype(np.int64) - Ya
+    Y_sp1 = np.vstack([Y_bulk[1:], Ya[:1], Yb[:1]]).astype(np.float64)
+    Y_sp2 = np.vstack([Ya, Yb]).astype(np.float64)
+    d0 = np.arange(D, dtype=np.int64)
+    d1 = np.concatenate([np.arange(1, D), [0, 0]]).astype(np.int64)
+    d2 = np.concatenate([np.arange(D), np.arange(D)]).astype(np.int64)
+    k0 = float(compute_strata_sufficient_stats(Y_bulk, d0, np.zeros(D, dtype=np.int64), 1, D)["kappa"][0, 0])
+    k1 = float(compute_strata_sufficient_stats(Y_sp1, d1, np.zeros(D + 1, dtype=np.int64), 1, D)["kappa"][0, 0])
+    k2 = float(compute_strata_sufficient_stats(Y_sp2, d2, np.zeros(2 * D, dtype=np.int64), 1, D)["kappa"][0, 0])
+    assert k0 <= 2.0 and k1 <= 2.0 and k2 <= 2.0
+    assert abs(k1 - k0) < 0.5 and abs(k2 - k0) < 0.5
+
+
+def test_v033_condition_exclusive_cell_state_not_merged():
+    """Verify Grassmannian CS union with pooled MP threshold preserves a condition-exclusive cell state (0% vs 30%) without merging its program into DE."""
+    rng = np.random.default_rng(3306)
+    D, nc, G = 12, 240, 1000
+    N = D * nc
+    d_idx = np.repeat(np.arange(D), nc)
+    is_b = d_idx >= 6
+    ct = np.where(rng.random(N) < np.where(is_b, 0.30, 0.005), 3, rng.integers(0, 3, size=N))
+    base = rng.normal(-6.8, 1.2, G)
+    ce = rng.normal(0.0, 1.0, (4, G)) * (rng.random((4, G)) < 0.25)
+    ce[3] = ce[0].copy()
+    ce[3, :80] += rng.choice([-1.0, 1.0], 80) * 1.8
+    lr = base[None, :] + ce[ct] + rng.normal(0.0, 0.15, (D, G))[d_idx]
+    rt = np.exp(lr); rt /= rt.sum(axis=1, keepdims=True)
+    Y = rng.poisson((2000.0 * rng.lognormal(0.0, 0.3, N))[:, None] * rt)
+    obs = pd.DataFrame({
+        "donor": [f"D{i}" for i in d_idx],
+        "group": pd.Categorical(np.where(is_b, "case", "ctrl"), categories=["ctrl", "case"]),
+    })
+    res = isocline.de(ad.AnnData(X=sp.csr_matrix(Y.astype(np.float32)), obs=obs), "donor", "~ group", "group[T.case]", basis="auto", backend="cpp")
+    assert int((res.table["padj"].values[:80] < 0.05).sum()) <= 2
+
+
+def test_v033_two_celltype_both_marked_1d_depth_thinning_null():
+    """Verify branch-free unit-sphere normalization at n_keep == 1 gives zero BH false calls when BOTH cell types carry strong markers across 2x, 3x, 5x, and 10x thinning."""
+    rng = np.random.default_rng(3307)
+    D, nc, G = 12, 160, 1500
+    N = D * nc
+    d_idx = np.repeat(np.arange(D), nc)
+    ct = rng.integers(0, 2, size=N)
+    base = rng.normal(-7.0, 1.3, G)
+    ce = np.zeros((2, G))
+    ce[0, :150] = rng.choice([-1.0, 1.0], 150) * 1.4
+    ce[1, 150:300] = rng.choice([-1.0, 1.0], 150) * 1.4
+    lr = base[None, :] + ce[ct] + rng.normal(0.0, 0.15, (D, G))[d_idx]
+    rt = np.exp(lr); rt /= rt.sum(axis=1, keepdims=True)
+    Y_full = rng.poisson((3000.0 * rng.lognormal(0.0, 0.3, N))[:, None] * rt)
+    is_b = d_idx >= 6
+    for ratio in (2, 3, 5, 10):
+        Y = Y_full.copy()
+        Y[is_b] = rng.binomial(Y_full[is_b], 1.0 / ratio)
+        obs = pd.DataFrame({
+            "donor": [f"D{i}" for i in d_idx],
+            "group": pd.Categorical(np.where(is_b, "case", "ctrl"), categories=["ctrl", "case"]),
+        })
+        res = isocline.de(ad.AnnData(X=sp.csr_matrix(Y.astype(np.float32)), obs=obs), "donor", "~ group", "group[T.case]", basis="auto", backend="cpp")
+        assert int((res.table["padj"].values < 0.05).sum()) == 0

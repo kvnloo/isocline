@@ -112,141 +112,228 @@ def _bh_tested_only(pvals: np.ndarray, tested: np.ndarray) -> np.ndarray:
     return padj
 
 
-def _auto_pca_embedding(Y, donor_idx: np.ndarray, D: int, max_comps: int = 50, chunk_size: int = 25_000) -> np.ndarray:
-    """3-pass streaming exact within-donor-eigenvector state PCA (O(G_sub^2) = 32 MB RAM even at 50M cells!).
+def _auto_pca_embedding(
+    Y,
+    donor_idx: np.ndarray,
+    D: int,
+    X1_donor: np.ndarray | None = None,
+    max_comps: int = 50,
+    chunk_size: int = 2_048,
+):
+    """3-pass streaming Grassmannian CS-decomposition spherical empirical-NB Pearson PCA (O(G_sub^2) = 32 MB RAM).
 
-    Pass 1: Streams chunks of Y (in-memory CSR/CSC/dense, backed h5py/AnnData, Zarr, or Dask) to compute exact
-            per-gene mean & variance of log1p(1e4 * Y / lib) without copying the full matrix.
-    Pass 2: Streams chunks over top-2,000 variable genes to accumulate the 2000 x 2000 total Gram matrix
-            G_tot = Y^T Y (32 MB) and (D, 2000) donor sums S_don (8 MB), forming the exact within-donor
-            covariance S_within = G_tot - sum_d (1/n_d) S_don[d] S_don[d]^T. Selects signal rank via the
-            Gavish-Donoho (2014) unknown-noise median singular-value threshold (up to max_comps).
-    Pass 3: Streams chunks to project globally centered cells Y_gc @ V into Z (N x n_keep).
+    1. Estimates baseline biological overdispersion phi_glob directly from top-quartile expressed genes
+       (zero hand-set theta) so NB Pearson residuals R_ij = (Y_ij - lib_i p_j) / sqrt(lib_i p_j + phi_glob (lib_i p_j)^2)
+       have zero depth-thinning mean shift at all orders and return rank 0 (K=1) on pure Poisson nulls.
+    2. When X1_donor defines discrete multi-donor contrast levels (grouped via exact GL(q)-invariant SVD row
+       equivalence, strictly invariant to contrast column order, covariate sign, scaling, and reference level),
+       forms each level's Gavish-Donoho projector P_m = V_m V_m^T, spans the union U_ws[:, :max_m r_m] via thin
+       SVD of W_stack = [V_1, ..., V_M], and retains the pooled within-donor directions exceeding the pooled
+       Gavish-Donoho Marchenko-Pastur threshold on G_w_all. This retains both shared cell types and strong
+       condition-exclusive cell states while pruning weak single-arm depth-noise axes and DE rotation axes.
+    3. Projects cell embeddings uniformly onto the unit hypersphere Z_i / ||Z_i||_2 at every retained rank
+       (n_keep >= 1) so binomial depth-thinning radial scaling cancels identically across all ranks (for a
+       1-axis embedding, this maps cells onto {-1, +1}, separating two cell types into two depth-invariant strata).
     """
     N, G = Y.shape
     n_c = min(max_comps, max(1, N - 1), max(1, G - 1))
-
-    # Pass 1: Exact per-gene mean & within-donor variance of log1p(1e4 * Y / lib)
-    sum_g = np.zeros(G, dtype=np.float64)
-    sum2_g = np.zeros(G, dtype=np.float64)
     donor_counts = np.bincount(donor_idx, minlength=D).astype(np.float64)
     pres_d = donor_counts > 0
-    track_within = (int(np.sum(pres_d)) > 1) and (D * G <= 100_000_000)
-    donor_sums_all = np.zeros((D, G), dtype=np.float64) if track_within else None
+    clip_val = float(np.sqrt(float(max(N, 1))))
+
+    lib_tot = 0.0
+    gsum = np.zeros(G, dtype=np.float64)
+    s_y2_l = np.zeros(G, dtype=np.float64)
     for s, e, blk in iter_row_chunks(Y, chunk_size=chunk_size):
         if sp.issparse(blk):
-            lib = np.maximum(np.asarray(blk.sum(axis=1)).ravel().astype(np.float64), 1.0)
-            bn = sp.diags(1e4 / lib) @ blk.astype(np.float64)
-            bn.data = np.log1p(np.maximum(bn.data, 0.0))
-            sum_g += np.asarray(bn.sum(axis=0)).ravel()
-            if track_within:
-                d_c = donor_idx[s:e]
-                M_d = sp.csr_matrix(
-                    (np.ones(e - s, dtype=np.float64), (d_c, np.arange(e - s))),
-                    shape=(D, e - s),
-                )
-                donor_sums_all += (M_d @ bn).toarray()
-            bn.data = bn.data ** 2
-            sum2_g += np.asarray(bn.sum(axis=0)).ravel()
+            lib1 = np.maximum(np.asarray(blk.sum(axis=1)).ravel().astype(np.float64), 1.0)
+            lib_tot += float(lib1.sum())
+            gsum += np.asarray(blk.sum(axis=0)).ravel().astype(np.float64)
+            b2 = blk.astype(np.float64)
+            b2.data = b2.data ** 2
+            s_y2_l += np.asarray((sp.diags(1.0 / lib1) @ b2).sum(axis=0)).ravel()
         else:
             arr = np.maximum(np.asarray(blk, dtype=np.float64), 0.0)
-            lib = np.maximum(arr.sum(axis=1, keepdims=True), 1.0)
-            bn = np.log1p(arr * (1e4 / lib))
-            sum_g += bn.sum(axis=0)
-            if track_within:
-                d_c = donor_idx[s:e]
-                M_d = sp.csr_matrix(
-                    (np.ones(e - s, dtype=np.float64), (d_c, np.arange(e - s))),
-                    shape=(D, e - s),
-                )
-                donor_sums_all += M_d @ bn
-            sum2_g += np.sum(bn * bn, axis=0)
+            lib1 = np.maximum(arr.sum(axis=1), 1.0)
+            lib_tot += float(lib1.sum())
+            gsum += arr.sum(axis=0)
+            s_y2_l += np.sum((arr * arr) / lib1[:, None], axis=0)
 
-    mean_g = sum_g / float(N)
-    if track_within:
-        between_ss = np.sum((donor_sums_all[pres_d] ** 2) / donor_counts[pres_d][:, None], axis=0)
-        var_g = np.maximum((sum2_g - between_ss) / float(N), 0.0)
-        del donor_sums_all
-    else:
-        var_g = np.maximum(sum2_g / float(N) - mean_g ** 2, 0.0)
+    if lib_tot <= 0.0 or not np.any(gsum > 0.0):
+        return np.zeros((N, 0), dtype=np.float64)
 
+    p_g = np.maximum(gsum / lib_tot, 1e-18)
+    var_p = np.where(gsum > 0.0, np.maximum((s_y2_l / p_g - gsum) / float(N), 0.0), 0.0)
+    mean_mu_g = gsum / float(N)
+    pos_mu = mean_mu_g > 0.0
+    expr_m = mean_mu_g >= max(float(np.quantile(mean_mu_g[pos_mu], 0.75)), 1e-6) if np.any(pos_mu) else pos_mu
+    phi_glob = (
+        float(np.median(np.maximum(var_p[expr_m] - 1.0, 0.0) / np.maximum(mean_mu_g[expr_m], 1e-6)))
+        if np.any(expr_m)
+        else 0.0
+    )
+    var_nb = var_p / (1.0 + phi_glob * mean_mu_g)
     if G > 2000:
-        top_g = np.sort(np.argsort(var_g)[-2000:])
+        top_g = np.sort(np.argsort(var_nb)[-2000:])
     else:
         top_g = np.arange(G, dtype=np.int64)
     G_sub = len(top_g)
-    mean_sub = mean_g[top_g]
+    p_sub = p_g[top_g]
 
-    # Pass 2: Accumulate exact 2000 x 2000 total Gram + (D, 2000) donor sums -> exact S_within = Y_dc^T Y_dc!
-    gram_tot = np.zeros((G_sub, G_sub), dtype=np.float64)
+    # Exact GL(q)-invariant discrete multi-donor contrast-level equivalence classes
+    lvl_d = None
+    M_lvl = 1
+    if X1_donor is not None and X1_donor.shape[0] == D and X1_donor.shape[1] >= 1:
+        X1c = np.asarray(X1_donor, dtype=np.float64)
+        X1c = X1c - np.mean(X1c, axis=0, keepdims=True)
+        if np.all(np.isfinite(X1c)) and float(np.max(np.abs(X1c))) > 1e-12:
+            U_x, s_x, _ = np.linalg.svd(X1c, full_matrices=False)
+            r_x = int(np.sum(s_x > 1e-8 * float(s_x[0])))
+            if r_x >= 1:
+                Ux_r = U_x[:, :r_x]
+                diff_x = Ux_r[:, None, :] - Ux_r[None, :, :]
+                adj_x = np.sum(diff_x * diff_x, axis=2) < 1e-12
+                n_uniq, inv_r = sp.csgraph.connected_components(sp.csr_matrix(adj_x), directed=False)
+                lvl_d_cnt = np.bincount(inv_r, minlength=n_uniq)
+                if n_uniq >= 2 and np.all(lvl_d_cnt >= 2):
+                    lvl_d = inv_r.astype(np.int64)
+                    M_lvl = int(n_uniq)
+
     donor_sums = np.zeros((D, G_sub), dtype=np.float64)
-    donor_counts = np.bincount(donor_idx, minlength=D).astype(np.float64)
+    sum_sub = np.zeros(G_sub, dtype=np.float64)
+    grams_m = [np.zeros((G_sub, G_sub), dtype=np.float64) for _ in range(M_lvl)]
+    n_m = np.zeros(M_lvl, dtype=np.float64)
 
     for s, e, blk in iter_row_chunks(Y, chunk_size=chunk_size):
         d_c = donor_idx[s:e]
         if sp.issparse(blk):
-            lib = np.maximum(np.asarray(blk.sum(axis=1)).ravel().astype(np.float64), 1.0)
-            sub_blk = blk[:, top_g].tocsr().astype(np.float64)
-            sub_blk = sp.diags(1e4 / lib) @ sub_blk
-            sub_blk.data = np.log1p(np.maximum(sub_blk.data, 0.0))
-            Yc = sub_blk.toarray()
+            lib1 = np.maximum(np.asarray(blk.sum(axis=1)).ravel().astype(np.float64), 1.0)
+            arr_s = blk[:, top_g].toarray().astype(np.float64)
         else:
             arr = np.maximum(np.asarray(blk, dtype=np.float64), 0.0)
-            lib = np.maximum(arr.sum(axis=1, keepdims=True), 1.0)
-            Yc = np.log1p(arr[:, top_g] * (1e4 / lib))
-
-        gram_tot += Yc.T @ Yc
-        # Fast O(n_c * G_sub) donor-sum accumulation using sparse indicator matmul (zero O(D*N) loop!)
+            lib1 = np.maximum(arr.sum(axis=1), 1.0)
+            arr_s = arr[:, top_g]
+        mu_b = np.outer(lib1, p_sub)
+        arr_s -= mu_b
+        mu_b *= (1.0 + phi_glob * mu_b)
+        np.maximum(mu_b, 1e-12, out=mu_b)
+        np.sqrt(mu_b, out=mu_b)
+        arr_s /= mu_b
+        np.clip(arr_s, -clip_val, clip_val, out=arr_s)
+        Rc = arr_s
+        sum_sub += Rc.sum(axis=0)
         M_d = sp.csr_matrix(
             (np.ones(e - s, dtype=np.float64), (d_c, np.arange(e - s))),
             shape=(D, e - s),
         )
-        donor_sums += M_d @ Yc
+        donor_sums += M_d @ Rc
+        if M_lvl >= 2:
+            lm_c = lvl_d[d_c]
+            for m_i in range(M_lvl):
+                msk = (lm_c == m_i)
+                if np.any(msk):
+                    Rm = Rc[msk]
+                    grams_m[m_i] += Rm.T @ Rm
+                    n_m[m_i] += float(Rm.shape[0])
+        else:
+            grams_m[0] += Rc.T @ Rc
+            n_m[0] += float(e - s)
 
-    # Exact identity: Y_dc^T Y_dc = Y^T Y - sum_{d: n_d > 0} (1/n_d) S_d S_d^T
-    pres_d = donor_counts > 0
-    if np.any(pres_d):
-        S_scaled = donor_sums[pres_d] / np.sqrt(donor_counts[pres_d])[:, None]
-        gram_within = gram_tot - S_scaled.T @ S_scaled
+    def _gd_eigh(G_mat: np.ndarray, N_eff: float):
+        G_mat = 0.5 * (G_mat + G_mat.T)
+        ev_a, V_a = np.linalg.eigh(G_mat)
+        ord_a = np.argsort(ev_a)[::-1]
+        ev = np.maximum(ev_a[ord_a], 0.0)
+        V_a = V_a[:, ord_a]
+        m_d, n_d = float(min(int(max(N_eff, 1.0)), G_sub)), float(max(int(max(N_eff, 1.0)), G_sub))
+        beta = m_d / max(n_d, 1.0)
+        omega_sv = 0.56 * (beta ** 3) - 0.95 * (beta ** 2) + 1.82 * beta + 1.43
+        nz = ev[ev > 1e-12 * max(float(ev[0]), 1e-12)]
+        s_med = float(np.median(np.sqrt(nz))) if len(nz) > 0 else 0.0
+        ev_thresh = (omega_sv * s_med) ** 2
+        rk = min(n_c, int(np.sum(ev[:n_c] > ev_thresh)))
+        return ev, V_a, rk
+
+    if M_lvl >= 2:
+        V_stack_list = []
+        r_list = []
+        for m_i in range(M_lvl):
+            dm = np.where((lvl_d == m_i) & pres_d)[0]
+            if len(dm) > 0:
+                Sm = donor_sums[dm] / np.sqrt(donor_counts[dm])[:, None]
+                G_wm = grams_m[m_i] - Sm.T @ Sm
+            else:
+                G_wm = grams_m[m_i]
+            _, Vm, rm = _gd_eigh(G_wm, n_m[m_i])
+            r_list.append(rm)
+            if rm > 0:
+                V_stack_list.append(Vm[:, :rm])
+        r_max = max(r_list) if r_list else 0
+        if r_max == 0 or not V_stack_list:
+            return np.zeros((N, 0), dtype=np.float64)
+        W_stack = np.hstack(V_stack_list)
+        U_ws, _, _ = np.linalg.svd(W_stack, full_matrices=False)
+        V_sub = U_ws[:, :r_max]
+        G_tot = np.zeros((G_sub, G_sub), dtype=np.float64)
+        for gm in grams_m:
+            G_tot += gm
+        if np.any(pres_d):
+            S_all = donor_sums[pres_d] / np.sqrt(donor_counts[pres_d])[:, None]
+            G_w_all = G_tot - S_all.T @ S_all
+        else:
+            G_w_all = G_tot
+        ev_all_p, _, _ = _gd_eigh(G_w_all, float(N))
+        m_da, n_da = float(min(N, G_sub)), float(max(N, G_sub))
+        ba = m_da / max(n_da, 1.0)
+        om_a = 0.56 * (ba ** 3) - 0.95 * (ba ** 2) + 1.82 * ba + 1.43
+        nz_a = ev_all_p[ev_all_p > 1e-12 * max(float(ev_all_p[0]), 1e-12)]
+        ev_th_all = (om_a * (float(np.median(np.sqrt(nz_a))) if len(nz_a) > 0 else 0.0)) ** 2
+        G_red = V_sub.T @ (0.5 * (G_w_all + G_w_all.T)) @ V_sub
+        ev_red, Q_red = np.linalg.eigh(0.5 * (G_red + G_red.T))
+        ev_red = np.maximum(ev_red[::-1], 0.0)
+        Q_red = Q_red[:, ::-1]
+        n_keep = min(r_max, int(np.sum(ev_red > ev_th_all)))
+        if n_keep == 0:
+            return np.zeros((N, 0), dtype=np.float64)
+        V = (V_sub @ Q_red[:, :n_keep]).copy()
     else:
-        gram_within = gram_tot
-    gram_within = 0.5 * (gram_within + gram_within.T)
+        if np.any(pres_d):
+            S_all = donor_sums[pres_d] / np.sqrt(donor_counts[pres_d])[:, None]
+            G_w_all = grams_m[0] - S_all.T @ S_all
+        else:
+            G_w_all = grams_m[0]
+        _, V_a, n_keep = _gd_eigh(G_w_all, float(N))
+        if n_keep == 0:
+            return np.zeros((N, 0), dtype=np.float64)
+        V = V_a[:, :n_keep].copy()
 
-    evals_all, evecs_all = np.linalg.eigh(gram_within)
-    ord_all = np.argsort(evals_all)[::-1]
-    evals = np.maximum(evals_all[ord_all], 0.0)
-    V_all = evecs_all[:, ord_all]
-
-    # Gavish-Donoho (2014) unknown-noise median rule omega(beta) * median(singular values)
-    m_dim, n_dim = float(min(N, G_sub)), float(max(N, G_sub))
-    beta = m_dim / max(n_dim, 1.0)
-    omega_sv = 0.56 * (beta ** 3) - 0.95 * (beta ** 2) + 1.82 * beta + 1.43
-    nz = evals[evals > 1e-12 * max(float(evals[0]), 1e-12)]
-    s_med = float(np.median(np.sqrt(nz))) if len(nz) > 0 else 0.0
-    ev_thresh = (omega_sv * s_med) ** 2
-    n_keep = max(1, min(n_c, int(np.sum(evals[:n_c] > ev_thresh))))
-
-    V = V_all[:, :n_keep].copy()
     max_abs_idx = np.argmax(np.abs(V), axis=0)
     signs = np.sign(V[max_abs_idx, np.arange(n_keep)])
     signs = np.where(signs == 0, 1.0, signs)
     V = V * signs[None, :]
 
-    # Pass 3: Stream-project globally centered cells (Yc - mean_sub) @ V directly into Z (N x n_keep)
     Z = np.empty((N, n_keep), dtype=np.float64)
-    shift_v = mean_sub @ V  # (n_keep,)
+    mean_sub = sum_sub / float(N)
+    shift_v = mean_sub @ V
     for s, e, blk in iter_row_chunks(Y, chunk_size=chunk_size):
         if sp.issparse(blk):
-            lib = np.maximum(np.asarray(blk.sum(axis=1)).ravel().astype(np.float64), 1.0)
-            sub_blk = blk[:, top_g].tocsr().astype(np.float64)
-            sub_blk = sp.diags(1e4 / lib) @ sub_blk
-            sub_blk.data = np.log1p(np.maximum(sub_blk.data, 0.0))
-            Z[s:e] = sub_blk.dot(V) - shift_v[None, :]
+            lib1 = np.maximum(np.asarray(blk.sum(axis=1)).ravel().astype(np.float64), 1.0)
+            arr_s = blk[:, top_g].toarray().astype(np.float64)
         else:
             arr = np.maximum(np.asarray(blk, dtype=np.float64), 0.0)
-            lib = np.maximum(arr.sum(axis=1, keepdims=True), 1.0)
-            Yc = np.log1p(arr[:, top_g] * (1e4 / lib))
-            Z[s:e] = Yc @ V - shift_v[None, :]
+            lib1 = np.maximum(arr.sum(axis=1), 1.0)
+            arr_s = arr[:, top_g]
+        mu_b = np.outer(lib1, p_sub)
+        arr_s -= mu_b
+        mu_b *= (1.0 + phi_glob * mu_b)
+        np.maximum(mu_b, 1e-12, out=mu_b)
+        np.sqrt(mu_b, out=mu_b)
+        arr_s /= mu_b
+        np.clip(arr_s, -clip_val, clip_val, out=arr_s)
+        Rc = arr_s
+        Z[s:e] = Rc @ V - shift_v[None, :]
+    z_nrm = np.sqrt(np.sum(Z * Z, axis=1, keepdims=True))
+    Z = Z / np.maximum(z_nrm, 1e-12)
     return Z
 
 
@@ -544,7 +631,7 @@ def de(
         basis_used = f"strata:{strata_key}"
     else:
         if basis in ("auto", "within_donor_pca"):
-            Z = _auto_pca_embedding(Y, donor_idx, D, max_comps=50, chunk_size=min(chunk_size, 25_000))
+            Z = _auto_pca_embedding(Y, donor_idx, D, X1_donor=X1, max_comps=50, chunk_size=min(chunk_size, 2_048))
             basis_used = "within_donor_pca"
         elif basis in adata.obsm:
             Z = np.asarray(adata.obsm[basis], dtype=np.float64)
@@ -556,7 +643,10 @@ def de(
                 f"Requested basis {basis!r} not found in adata.obsm (available: {list(adata.obsm.keys())}). "
                 "Pass basis='within_donor_pca', basis='auto', or basis=None for global mode."
             )
-        mf = build_pure_graph_manifold(Z, donor_idx, D, X, p0=p0)
+        if Z.shape[1] == 0:
+            mf = {"strata": np.zeros(N, dtype=np.int64), "K_strata": 1, "K_coarse_full": None, "n_comp": 1, "comp_labels": np.zeros(N, dtype=np.int64), "k_eff": 1}
+        else:
+            mf = build_pure_graph_manifold(Z, donor_idx, D, X, p0=p0)
         strata = mf["strata"]
         K = mf["K_strata"]
         stratum_names = [f"stratum_{k}" for k in range(K)]
@@ -572,11 +662,11 @@ def de(
     val_k = np.where(valid_strata)[0]
     Kv = len(val_k)
 
-    # Precompute smooth spectral eigenmodes on val_k (works for ALL designs including block=, offset=, weights=, TREAT!)
+    # Precompute rotation-invariant smooth spectral eigenspace blocks on val_k
     R_s = 0
-    mode_w_pos = None
-    mode_w_neg = None
-    mode_simes_w = None
+    U_sm_sub = None
+    pi_sm = None
+    sm_blocks = []
     if mf["K_coarse_full"] is not None and Kv >= 3:
         Kc = mf["K_coarse_full"][np.ix_(val_k, val_k)]
         dc = np.maximum(Kc.sum(axis=1), 1e-12)
@@ -586,30 +676,38 @@ def de(
         evals_c, evecs_c = evals_c[order], evecs_c[:, order]
         lam_c = np.maximum(0.0, 1.0 - evals_c[1:])
         R_cand = min(int(np.sum(lam_c < 0.95)), 6)
+        while R_cand < len(lam_c) and R_cand < 12 and abs(float(lam_c[R_cand] - lam_c[R_cand - 1])) < 1e-3:
+            R_cand += 1
         if R_cand > 0:
-            # Abundance-weighted (non-collapsing) reference measure across identifiable strata
-            pi_s = L_kd[val_k].sum(axis=1)
-            pi_s = pi_s / max(float(pi_s.sum()), 1e-12)
+            pi_sm = L_kd[val_k].sum(axis=1)
+            pi_sm = pi_sm / max(float(pi_sm.sum()), 1e-12)
             Phi_raw = evecs_c[:, 1:1 + R_cand] / np.sqrt(np.maximum(dc, 1e-12))[:, None]
-            m_idx = np.argmax(np.abs(Phi_raw), axis=0)
-            s_phi = np.sign(Phi_raw[m_idx, np.arange(Phi_raw.shape[1])])
-            Phi_raw = Phi_raw * np.where(s_phi == 0, 1.0, s_phi)[None, :]
-            wp_list, wn_list, sw_list = [], [], []
-            for r_i in range(R_cand):
-                v = Phi_raw[:, r_i].copy()
-                v -= np.sum(pi_s * v)
-                vp = np.maximum(v, 0.0) * pi_s
-                vn = np.maximum(-v, 0.0) * pi_s
-                if vp.sum() <= 1e-10 or vn.sum() <= 1e-10:
-                    continue
-                wp_list.append(vp / vp.sum())
-                wn_list.append(vn / vn.sum())
-                sw_list.append(1.0 / (1.0 + lam_c[r_i]))
-            if wp_list:
-                R_s = len(wp_list)
-                mode_w_pos = np.vstack(wp_list)  # (R_s, Kv)
-                mode_w_neg = np.vstack(wn_list)  # (R_s, Kv)
-                mode_simes_w = np.array(sw_list, dtype=np.float64)
+            Phi_c = Phi_raw - (pi_sm @ Phi_raw)[None, :]
+            lam_sel = lam_c[:R_cand]
+            raw_blocks = []
+            b_start = 0
+            for b_i in range(1, R_cand):
+                if abs(float(lam_sel[b_i] - lam_sel[b_i - 1])) >= 1e-2:
+                    raw_blocks.append((b_start, b_i))
+                    b_start = b_i
+            raw_blocks.append((b_start, R_cand))
+            U_parts = []
+            col_cur = 0
+            for bs, be in raw_blocks:
+                Pb = Phi_c[:, bs:be]
+                Wb = Pb * np.sqrt(np.maximum(pi_sm, 0.0))[:, None]
+                Gb = Wb.T @ Wb
+                ev_b, V_b = np.linalg.eigh(0.5 * (Gb + Gb.T))
+                kp_b = ev_b > 1e-10 * max(float(ev_b[-1]), 1e-12)
+                if np.any(kp_b):
+                    Ub = Pb @ (V_b[:, kp_b] / np.sqrt(ev_b[kp_b])[None, :])
+                    mb = int(Ub.shape[1])
+                    U_parts.append(Ub)
+                    sm_blocks.append((col_cur, col_cur + mb, float(np.mean(lam_sel[bs:be]))))
+                    col_cur += mb
+            if U_parts:
+                U_sm_sub = np.hstack(U_parts)
+                R_s = int(U_sm_sub.shape[1])
 
     # Cluster IDs for donor/block-clustered cross-stratum influence aggregation
     if block_id is not None:
@@ -623,18 +721,21 @@ def de(
     # Accumulators for influence-function smooth spectral modes (zero extra IRLS calls!)
     need_smooth_inf = (R_s > 0) and (Kv >= 3)
     if need_smooth_inf:
-        Psi_pos = np.zeros((R_s, q, B_cl, G), dtype=np.float64)
-        Psi_neg = np.zeros((R_s, q, B_cl, G), dtype=np.float64)
-        B_pos = np.zeros((R_s, q, G), dtype=np.float64)
-        B_neg = np.zeros((R_s, q, G), dtype=np.float64)
-        W_pos = np.zeros((R_s, G), dtype=np.float64)
-        W_neg = np.zeros((R_s, G), dtype=np.float64)
-        Vp_pos = np.zeros((R_s, G), dtype=np.float64)
-        Vp_neg = np.zeros((R_s, G), dtype=np.float64)
-        Vpe_pos = np.zeros((R_s, G), dtype=np.float64)
-        Vpe_neg = np.zeros((R_s, G), dtype=np.float64)
-        Vg_pos = np.zeros((R_s, G), dtype=np.float64)
-        Vg_neg = np.zeros((R_s, G), dtype=np.float64)
+        W_sm_g = np.zeros(G, dtype=np.float64)
+        U_sm_g = np.zeros((R_s, G), dtype=np.float64)
+        B_sm0 = np.zeros((q, G), dtype=np.float64)
+        B_sm = np.zeros((R_s, q, G), dtype=np.float64)
+        Psi_sm0 = np.zeros((q, B_cl, G), dtype=np.float64)
+        Psi_sm = np.zeros((R_s, q, B_cl, G), dtype=np.float64)
+        Vp_sm0 = np.zeros(G, dtype=np.float64)
+        Vp_sm1 = np.zeros((R_s, G), dtype=np.float64)
+        Vp_sm2 = np.zeros((R_s, R_s, G), dtype=np.float64)
+        Vpe_sm0 = np.zeros(G, dtype=np.float64)
+        Vpe_sm1 = np.zeros((R_s, G), dtype=np.float64)
+        Vpe_sm2 = np.zeros((R_s, R_s, G), dtype=np.float64)
+        Vg_sm0 = np.zeros(G, dtype=np.float64)
+        Vg_sm1 = np.zeros((R_s, G), dtype=np.float64)
+        Vg_sm2 = np.zeros((R_s, R_s, G), dtype=np.float64)
 
     # Step 2: Per-stratum native-count fits
     stratum_lfc = np.full((K, G), np.nan, dtype=np.float64)
@@ -689,33 +790,33 @@ def de(
             am_single = am
         if need_smooth_inf and "infl_cl" in am:
             tm = am["tested"] & np.isfinite(am["v_prior_c"]) & (am["v_prior_c"] > 1e-20)
-            # Precision weighting (1 / (v_prior + v_gauge)) downweights noisy/1-donor tail strata cleanly
             v_tot_k = np.maximum(am["v_prior_c"] + am["v_gauge_c"], 1e-12)
-            prec_k = np.where(tm, 1.0 / v_tot_k, 0.0)
-            bc_k = am["beta_c"]        # (q, G)
-            inf_k = am["infl_cl"]      # (q, B_cl, G)
-            vp_k = np.where(tm, am["v_prior_c"], 0.0)
-            vpe_k = np.where(tm, am["v_prior_eff_c"], 0.0)
-            vg_k = np.where(tm, am["v_gauge_c"], 0.0)
-            for r_i in range(R_s):
-                wp = float(mode_w_pos[r_i, i_m])
-                wn = float(mode_w_neg[r_i, i_m])
-                if wp > 0.0:
-                    wk = wp * prec_k
-                    W_pos[r_i] += wk
-                    B_pos[r_i] += wk[None, :] * bc_k
-                    Psi_pos[r_i] += wk[None, None, :] * inf_k
-                    Vp_pos[r_i] += (wk * wk) * vp_k
-                    Vpe_pos[r_i] += (wk * wk) * vpe_k
-                    Vg_pos[r_i] += (wk * wk) * vg_k
-                elif wn > 0.0:
-                    wk = wn * prec_k
-                    W_neg[r_i] += wk
-                    B_neg[r_i] += wk[None, :] * bc_k
-                    Psi_neg[r_i] += wk[None, None, :] * inf_k
-                    Vp_neg[r_i] += (wk * wk) * vp_k
-                    Vpe_neg[r_i] += (wk * wk) * vpe_k
-                    Vg_neg[r_i] += (wk * wk) * vg_k
+            wk = float(pi_sm[i_m]) * np.where(tm, 1.0 / v_tot_k, 0.0)
+            wk2 = wk * wk
+            u_k = U_sm_sub[i_m]
+            uu_k = np.outer(u_k, u_k)
+            bc_k = am["beta_c"]
+            inf_k = am["infl_cl"]
+            vp_k = wk2 * np.where(tm, am["v_prior_c"], 0.0)
+            vpe_k = wk2 * np.where(tm, am["v_prior_eff_c"], 0.0)
+            vg_k = wk2 * np.where(tm, am["v_gauge_c"], 0.0)
+            wb_k = wk[None, :] * bc_k
+            wi_k = wk[None, None, :] * inf_k
+            W_sm_g += wk
+            U_sm_g += u_k[:, None] * wk[None, :]
+            B_sm0 += wb_k
+            B_sm += u_k[:, None, None] * wb_k[None, :, :]
+            Psi_sm0 += wi_k
+            Psi_sm += u_k[:, None, None, None] * wi_k[None, :, :, :]
+            Vp_sm0 += vp_k
+            Vp_sm1 += u_k[:, None] * vp_k[None, :]
+            Vp_sm2 += uu_k[:, :, None] * vp_k[None, None, :]
+            Vpe_sm0 += vpe_k
+            Vpe_sm1 += u_k[:, None] * vpe_k[None, :]
+            Vpe_sm2 += uu_k[:, :, None] * vpe_k[None, None, :]
+            Vg_sm0 += vg_k
+            Vg_sm1 += u_k[:, None] * vg_k[None, :]
+            Vg_sm2 += uu_k[:, :, None] * vg_k[None, None, :]
 
     # Step 3: Global test via joint stratum-blocked Firth QLF (zero synthetic direct-standardized pooling!)
     res_glob = None
@@ -758,48 +859,84 @@ def de(
     p_global = res_glob["pval"]
     tested_any |= res_glob["tested"]
 
-    # Step 4: Smooth spectral modes via donor/block-clustered influence-function combination + EB moderation
+    # Step 4: Exact O(m)-rotation-invariant eigenvalue-block smooth F-tests + Weighted Simes combination
     p_smooth = np.ones(G, dtype=np.float64)
     has_smooth = False
-    if need_smooth_inf:
-        p_cl_sm = min(p - (1 if block_mode_stratum == "fixed_schur" else 0), B_cl - 1)
-        df_cl_sm = max(float(B_cl - p_cl_sm), 1.0)
-        k4_med = float(np.median(k4_list)) if k4_list else 0.0
-        df_sm_vec = np.full(G, max(df_cl_sm / (1.0 + 0.5 * k4_med), 0.5), dtype=np.float64)
-        p_modes, w_modes = [], []
-        for r_i in range(R_s):
-            ok_g = (W_pos[r_i] > 1e-12) & (W_neg[r_i] > 1e-12)
-            if not np.any(ok_g):
-                continue
-            wp_g = W_pos[r_i, ok_g]
-            wn_g = W_neg[r_i, ok_g]
-            theta_r = B_pos[r_i][:, ok_g] / wp_g[None, :] - B_neg[r_i][:, ok_g] / wn_g[None, :]  # (q, Go)
-            psi_r = Psi_pos[r_i][:, :, ok_g] / wp_g[None, None, :] - Psi_neg[r_i][:, :, ok_g] / wn_g[None, None, :]  # (q, B_cl, Go)
-            v_pr = Vp_pos[r_i, ok_g] / (wp_g ** 2) + Vp_neg[r_i, ok_g] / (wn_g ** 2)
-            v_pr_eff = Vpe_pos[r_i, ok_g] / (wp_g ** 2) + Vpe_neg[r_i, ok_g] / (wn_g ** 2)
-            v_gg = Vg_pos[r_i, ok_g] / (wp_g ** 2) + Vg_neg[r_i, ok_g] / (wn_g ** 2)
-            v_clus = np.sum(psi_r * psi_r, axis=(0, 1)) / float(q)
-            s2_r = np.where(v_pr_eff > 1e-12 * np.maximum(v_pr, 1e-30), v_clus / np.maximum(v_pr_eff, 1e-30), np.nan)
-            eb_r = smyth_phipson_eb(s2_r, df_sm_vec[ok_g], robust=True)
-            v_tot = eb_r["s2_post"] * v_pr + v_gg
-            df_r = eb_r["df_total"]
-            pm = np.ones(G, dtype=np.float64)
-            if q == 1:
-                se_r = np.sqrt(np.maximum(v_tot, 1e-30))
+    if need_smooth_inf and sm_blocks:
+        ok_g = W_sm_g > 1e-12
+        if np.any(ok_g):
+            p_cl_sm = min(p - (1 if block_mode_stratum == "fixed_schur" else 0), B_cl - 1)
+            df_cl_sm = max(float(B_cl - p_cl_sm), 1.0)
+            k4_med = float(np.median(k4_list)) if k4_list else 0.0
+            df_base_sm = max(df_cl_sm / (1.0 + 0.5 * k4_med), 0.5)
+
+            wg = W_sm_g[ok_g]
+            inv_w = 1.0 / wg
+            inv_w2 = inv_w * inv_w
+            ubar = U_sm_g[:, ok_g] * inv_w[None, :]
+            theta_all = (B_sm[:, :, ok_g] - ubar[:, None, :] * B_sm0[None, :, ok_g]) * inv_w[None, None, :]
+            psi_all = (Psi_sm[:, :, :, ok_g] - ubar[:, None, None, :] * Psi_sm0[None, :, :, ok_g]) * inv_w[None, None, None, :]
+            ub_g = ubar.T
+            Vp_1_all = Vp_sm1[:, ok_g].T; Vpe_1_all = Vpe_sm1[:, ok_g].T; Vg_1_all = Vg_sm1[:, ok_g].T
+            Vp_2_all = Vp_sm2[:, :, ok_g].transpose(2, 0, 1)
+            Vpe_2_all = Vpe_sm2[:, :, ok_g].transpose(2, 0, 1)
+            Vg_2_all = Vg_sm2[:, :, ok_g].transpose(2, 0, 1)
+            Vp_0_o = Vp_sm0[ok_g]; Vpe_0_o = Vpe_sm0[ok_g]; Vg_0_o = Vg_sm0[ok_g]
+
+            p_blk_list, w_blk_list = [], []
+            for bs, be, lam_b in sm_blocks:
+                mb = be - bs
+                ub_b = ub_g[:, bs:be]
+                ub_out = ub_b[:, :, None] * ub_b[:, None, :]
+                th_b = theta_all[bs:be]
+                ps_b = psi_all[bs:be]
+                Vp_b = (Vp_2_all[:, bs:be, bs:be] - ub_b[:, :, None] * Vp_1_all[:, None, bs:be] - Vp_1_all[:, bs:be, None] * ub_b[:, None, :] + Vp_0_o[:, None, None] * ub_out) * inv_w2[:, None, None]
+                Vpe_b = (Vpe_2_all[:, bs:be, bs:be] - ub_b[:, :, None] * Vpe_1_all[:, None, bs:be] - Vpe_1_all[:, bs:be, None] * ub_b[:, None, :] + Vpe_0_o[:, None, None] * ub_out) * inv_w2[:, None, None]
+                Vg_b = (Vg_2_all[:, bs:be, bs:be] - ub_b[:, :, None] * Vg_1_all[:, None, bs:be] - Vg_1_all[:, bs:be, None] * ub_b[:, None, :] + Vg_0_o[:, None, None] * ub_out) * inv_w2[:, None, None]
+                Vp_b = 0.5 * (Vp_b + Vp_b.transpose(0, 2, 1))
+                Vpe_b = 0.5 * (Vpe_b + Vpe_b.transpose(0, 2, 1))
+                Vg_b = 0.5 * (Vg_b + Vg_b.transpose(0, 2, 1))
+                V_cl_b = np.einsum("rqcg,sqcg->grs", ps_b, ps_b) / float(q)
+
+                ev_pe, U_pe = np.linalg.eigh(Vpe_b)
+                ev_pe_max = np.maximum(ev_pe[:, -1], 0.0)
+                keep_pe = ev_pe > (1e-8 * np.maximum(ev_pe_max, 1e-30))[:, None]
+                r_eff_pe = np.sum(keep_pe, axis=1)
+                inv_ev_pe = np.where(keep_pe, 1.0 / np.maximum(ev_pe, 1e-30), 0.0)
+                u_vc_u = np.einsum("gri,grs,gsi->gi", U_pe, V_cl_b, U_pe)
+                s2_b = np.where(r_eff_pe > 0, np.sum(inv_ev_pe * u_vc_u, axis=1) / np.maximum(r_eff_pe.astype(np.float64), 1.0), np.nan)
+                df_b_vec = np.maximum(np.full(int(np.sum(ok_g)), df_base_sm, dtype=np.float64) * np.maximum(r_eff_pe.astype(np.float64), 1.0) / float(mb), 0.5)
+                eb_b = smyth_phipson_eb(s2_b, df_b_vec, robust=True)
+                s2_post_b = eb_b["s2_post"]
+                df_tot_b = eb_b["df_total"]
+
+                V_tot_b = s2_post_b[:, None, None] * Vp_b + Vg_b
+                V_tot_b = 0.5 * (V_tot_b + V_tot_b.transpose(0, 2, 1))
+                ev_t, U_t = np.linalg.eigh(V_tot_b)
+                ev_t_max = np.maximum(ev_t[:, -1], 0.0)
+                keep_t = ev_t > (1e-8 * np.maximum(ev_t_max, 1e-30))[:, None]
+                r_eff_t = np.sum(keep_t, axis=1)
+                inv_ev_t = np.where(keep_t, 1.0 / np.maximum(ev_t, 1e-30), 0.0)
+
+                proj_t = np.einsum("gri,rqg->giq", U_t, th_b)
+                q_form = np.sum(inv_ev_t[:, :, None] * (proj_t * proj_t), axis=(1, 2))
                 if lfc_threshold > 0.0:
-                    tau_diff = 2.0 * float(lfc_threshold)
-                    al = np.abs(theta_r[0])
-                    pm[ok_g] = np.clip(stats.t.sf((al - tau_diff) / np.maximum(se_r, 1e-12), df_r) + stats.t.sf((al + tau_diff) / np.maximum(se_r, 1e-12), df_r), 0.0, 1.0)
-                else:
-                    pm[ok_g] = np.clip(2.0 * stats.t.sf(np.abs(theta_r[0]) / np.maximum(se_r, 1e-12), df_r), 0.0, 1.0)
-            else:
-                f_r = (np.sum(theta_r * theta_r, axis=0) / float(q)) / np.maximum(v_tot, 1e-30)
-                pm[ok_g] = np.clip(np.nan_to_num(stats.f.sf(np.maximum(f_r, 0.0), q, df_r), nan=1.0), 0.0, 1.0)
-            p_modes.append(pm)
-            w_modes.append(float(mode_simes_w[r_i]))
-        if p_modes:
-            has_smooth = True
-            p_smooth = combine_weighted_simes(np.vstack(p_modes), np.array(w_modes, dtype=np.float64))
+                    tr_inv_t = np.sum(inv_ev_t, axis=1)
+                    tau_rad = float(lfc_threshold) * np.sqrt(np.maximum(tr_inv_t, 0.0))
+                    q_form = np.maximum(np.sqrt(np.maximum(q_form, 0.0)) - tau_rad, 0.0) ** 2
+                df1_b = np.maximum(r_eff_t.astype(np.float64) * float(q), 1.0)
+                f_b = np.where(r_eff_t > 0, q_form / df1_b, 0.0)
+                pm_b = np.ones(G, dtype=np.float64)
+                pm_b[ok_g] = np.where(
+                    r_eff_t > 0,
+                    np.clip(np.nan_to_num(stats.f.sf(np.maximum(f_b, 0.0), df1_b, df_tot_b), nan=1.0), 0.0, 1.0),
+                    1.0,
+                )
+                p_blk_list.append(pm_b)
+                w_blk_list.append(float(mb) / (1.0 + lam_b))
+            if p_blk_list:
+                has_smooth = True
+                p_smooth = combine_weighted_simes(np.vstack(p_blk_list), np.array(w_blk_list, dtype=np.float64))
 
     # Step 5: Fine Micro-Strata / Rare Niche DE (Weighted Simes)
     p_rare = np.ones(G, dtype=np.float64)

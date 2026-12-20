@@ -1,4 +1,4 @@
-# Isocline v0.3.1
+# Isocline v0.3.3
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/isocline/blob/main/paper/ISOCLINE.pdf)
 
@@ -6,20 +6,59 @@ https://github.com/user-attachments/assets/42aa9c49-63d6-4386-b755-67e4f73e2cb3
 
 **Donor-aware continuous single-cell, mixed/blocked, and bulk RNA-seq differential expression with zero public-API tuning knobs.**
 
-Cell-level DE tests (Wilcoxon, t-test, hurdle models) ignore donor structure and yield 20–82% false positives on donor-shuffled nulls. Global pseudobulk (DESeq2, edgeR, limma-voom) stays calibrated across donors (and leads Isocline 0.3.2 on purified-cell-type bulk concordance, speed, and between-group depth shifts; see Known issues and Independent Open Benchmark), while erasing continuous gradients and rare niches without upstream integration and clustering.
+Cell-level DE tests (Wilcoxon, t-test, hurdle models) ignore donor structure and yield 20–82% false positives on donor-shuffled nulls. Global pseudobulk (DESeq2, edgeR, limma-voom) stays calibrated across donors (and still leads Isocline 0.3.3 on purified-cell-type bulk concordance, bulk point-null power, zero residual depth-shift calls, and wall-clock speed; see Benchmarks and Known limitations), while erasing continuous gradients and rare niches without upstream integration and clustering.
 
 Isocline handles bulk RNA-seq, paired and repeated-measures cohorts, discrete cell-type DE and cluster-free continuous manifold DE with one donor-level count model. It supports design formulas (`~ condition + batch + sex + age`), arbitrary contrasts, `TREAT` fold-change thresholds, per-gene offsets and weights, and out-of-core `.h5ad`, Zarr and Dask inputs.
 
 ![Null calibration and compositional closure](figures/fig1_calibration_and_closure.png)
 
 
-## Known issues (0.3.2)
+## What's new in v0.3.3
 
-- **DO NOT use v0.3.2 on full-length non-UMI counts (e.g. Smart-seq2):** On Tabula Muris Senis aging muscle Smart-seq2 counts (5 donor-label permutations), Isocline 0.3.2 calls a mean of **5,012.6 of 13,319 genes (37.6%, max 5,480, raw FPR 0.488)** as false positives at BH FDR < 0.05, compared with **102.2 of 13,319** for pseudobulk `edgeR-QLF` (~49× higher; raw FPR 0.125). On the real aging contrast, **1,423 of 13,319 genes (10.7%)** fail to converge.
-- **Between-group sequencing-depth differences produce hundreds of false calls:** When identical real Kong cells are thinned to create a 3-fold or 5-fold depth difference between groups, Isocline 0.3.2 calls **434 of 19,049** false positives at 3× (reversed B-vs-A: 434) and **1,088 of 19,049** at 5× (reversed B-vs-A: 1,088), whereas pseudobulk `edgeR-QLF` calls **0 of 19,049** at both 3× and 5× (and pseudobulk `DESeq2` calls 2 of 19,049 at both). Cell-level Scanpy Wilcoxon calls 16,541 / 17,495.
-- **Real UMI scRNA donor-permutation rate and runtime vs. pseudobulk `edgeR-QLF`:** Across 10 donor-label permutations, Isocline 0.3.2 calls a mean of **7.6 of 20,507** (max 28; wall time **141.2 s**) on Wilk and **14.2 of 19,049** (max 54; **138.1 s**) on Kong, vs. pseudobulk `edgeR-QLF` at **0.2** (**3.3 s**) and **0.1** (**2.8 s**), and `limma-voom` at **0.1** (pseudobulk `DESeq2` calls 60.2 [max 516] on Wilk and 27.6 on Kong).
+- **Full-length non-UMI calibration (Smart-seq2):** Estimates read-amplification scale (`kappa_amp`) continuously via pair-zero-weighted low-occupancy Fano dispersion (near 1.0 on UMI and bulk/split-bulk counts, ~896 on Smart-seq2), propagates donor `kappa` into joint global tests, and raises Firth IRLS `max_iter` to 100 (120 block-Schur). On Tabula Muris Senis Smart-seq2 aging muscle (5 donor permutations), false calls drop from 5,179.6 / 14,485 (max 5,712) in v0.3.2 to **0.0 / 14,485** (max 0; pseudobulk `edgeR-QLF` calls 102.2), and real aging-contrast non-convergence drops from 1,784 to **2**.
+- **Between-group sequencing-depth calibration & structureless basis:** Replaces `log1p` auto-PCA with 3-pass streaming Grassmannian CS-decomposition empirical-NB Pearson PCA (uniform unit-sphere normalization at every retained rank `n >= 1`, mapping 1-axis embeddings onto two depth-invariant strata), discrete-deviance CR2 global sandwich variance, and median-rate harmonic-mean Stage B weighting. On full 15,170-cell Kong depth thinning (both A-vs-B and B-vs-A orders), false calls drop from 503 / 1,079 / 6,563 to **1 / 2 / 3** at 3× / 5× / 20× (frozen eval full mode 5×: 1,132 to **4**), 2-cell-type 1D depth thinning drops from 4 to **0**, and structureless Poisson strata collapse from 15 / 76 / 128 to **1 / 1 / 1**.
+- **Rotation-invariant smooth modes & cleanup:** Replaces signed smooth eigenmodes with `O(m)`-rotation-invariant eigenvalue-block F-tests, removes two unused internal helpers, and validates `phi_cell_override` shape and finiteness.
 
-## What's new in v0.3.1
+### v0.3.3 vs v0.3.2 verified comparison
+
+| Benchmark | v0.3.2 | v0.3.3 | Change |
+|---|---:|---:|---:|
+| TMS Smart-seq2 5-perm donor null (mean / max BH FP) | 5,179.6 / 5,712 | **0.0 / 0** | Eliminated |
+| TMS Smart-seq2 real aging non-convergence | 1,784 | **2** | 892× drop |
+| Full Kong 15k 3× depth-shift null (A-vs-B / B-vs-A) | 503 / 503 | **1 / 1** | 503× drop |
+| Full Kong 15k 5× depth-shift null (A-vs-B / B-vs-A) | 1,079 / 1,079 | **2 / 2** | 540× drop |
+| Full Kong 15k 20× depth-shift null (A-vs-B / B-vs-A) | 6,563 / 6,563 | **3 / 3** | 2,188× drop |
+| Frozen eval full mode 5× depth null (A-vs-B / B-vs-A) | 1,132 / 1,132 | **4 / 4** | 283× drop |
+| Kong 6k 3× / 5× / 20× depth null (both orders) | 201 / 425 / 1,525 | **2 / 4 / 7** | 100–218× drop |
+| 2-cell-type 1D depth null (1-marked 12r / both-marked 16r) | 4 / 59 | **0 / 0** | 0 across all 28 runs |
+| Structureless Poisson strata (N = 2k / 10k / 150k) | 15 / 76 / 128 | **1 / 1 / 1** | Exact K = 1 |
+| SEQC / MAQC-III 613 TaqMan AUROC | 0.9399 | **0.9406** | +0.0007 (#1) |
+| Schurch 12v12 T = 0.0 AUROC / TPR | 0.8813 / 0.4325 | **0.8923 / 0.4396** | +1.1 / +0.7 pp |
+| Schurch WT-vs-WT 12v12 null (5-split max BH FP) | 0 | **0** | Exact zero |
+| `muscat` cluster-free AUPRC / TPR / FDP | 0.9114 / 0.6500 / 0.0152 | **0.9169 / 0.6800 / 0.0049** | Better on all 3 |
+| `muscat` opposite-sign `db` TPR | 0.4182 | **0.4727** | +5.5 pp |
+| Wilk 3-perm UMI donor null (mean BH FP / wall s) | 6.0 / 128.75 | **1.67 / 135.02** | 3.6× fewer FP |
+| Kong 3-perm UMI donor null (mean BH FP / wall s) | 6.33 / 171.82 | **4.67 / 193.09** | Fewer FP, +12% time |
+| Squair 5 purified-cell-type mean AUCC@500 / max nonconv | 0.2204 / 292 | **0.1896 / 5** | −3.1 pp AUCC, 58× less nonconv |
+| Bottomly 2011 bulk calls (FDR < 0.05) | 751 | **749** | −2 calls |
+| Frozen eval full mode wall time / peak RSS | 224.0 s / 2,385.4 MB | **245.81 s / 2,373.0 MB** | +9.7% time, −12 MB RAM |
+| 3× compositional-shift pure-DA null (A-vs-B / B-vs-A) | 28 / 28 | **2 / 2** | 14× drop |
+| Kang 2018 IFN-β (`basis="auto"`, `block="replicate"`) sig / nonconv | 1,165 / 8 | **1,967 / 0** | +69% sig, 0 nonconv |
+| Kang 2018 PBMC control 4v4 donor-shuffle (split 0 BH FP) | 6 | **2** | 3× drop |
+| GSE52778 paired Airway (`block="donor"`) sig / qPCR markers | 4,675 / 8 | **4,485 / 8** | −190 calls, 8/8 qPCR |
+| Haber 2017 *Salmonella* intestine (2v4) sig / local-only | 966 / 60 | **199 / 16** | −79% calls (2v4 unbalanced) |
+
+## Known limitations (v0.3.3)
+
+- **Residual between-group depth-shift false calls vs. pseudobulk `edgeR-QLF`:** Although v0.3.3 cuts depth-shift false calls by 100–2,188×, small residual counts remain: **1 / 2 / 3** on full 15,170-cell Kong (`3× / 5× / 20×`, both orders), **4 / 4** in frozen eval full mode (`5×`), and **2 / 4 / 7** on 6,000-cell Kong (`3× / 5× / 20×`), compared with **0** for pseudobulk `edgeR-QLF` (and 2 for `DESeq2`). On Tabula Muris Senis Smart-seq2, v0.3.3 reaches **0.0** mean (max **0**) across 5 permutations and **2** non-converged genes on the real aging contrast (vs. pseudobulk `edgeR-QLF` 102.2 permutation calls). Reaching zero across every depth ratio is the top next-cycle priority.
+- **Purified single-cell-type bulk concordance (Squair 2021):** On the 5 verified paired studies (tie-broken AUCC@500 vs. bulk `edgeR`), Isocline v0.3.3 drops from 0.2204 in v0.3.2 to **0.1896** (`Hagai2018_mouse-pic` 0.3576 → 0.2296 and `Hagai2018_mouse-lps` 0.4526 → 0.3877, while `CanoGamez2020_memory-iTreg` improves 0.1190 → 0.1539, `Angelidis2019_pneumo` improves 0.0714 → 0.0850, and max non-convergence drops 292 → 5), behind pseudobulk `edgeR-LRT` (0.277), `edgeR-QLF` (0.273), `DESeq2` (0.264), `limma-trend` (0.255), and `limma-voom` (0.242).
+- **Bulk RNA-seq point-null power (Schurch 2016 & Bottomly 2011):** On Schurch 12v12 (`T = 0.0`), Isocline v0.3.3 TPR is **0.4396** vs. **0.798–0.803** for R incumbents; on Bottomly 2011 (`v0.3.2` open benchmark), consensus recall is 0.741 vs. 0.992–1.000 (`v0.3.3` calls 749 vs. 751 on the ReCount table).
+- **Real UMI scRNA donor-permutation rate and runtime vs. pseudobulk `edgeR-QLF`:** On matched 3-permutation UMI nulls, v0.3.3 cuts false calls to **1.67** (max 3, **135.02 s**) on Wilk and **4.67** (max 9, **193.09 s**) on Kong vs. v0.3.2 (6.0 / 128.75 s and 6.33 / 171.82 s), still above pseudobulk `edgeR-QLF` (0.2 / 3.3 s and 0.1 / 2.8 s on the 10-perm open benchmark).
+
+- **Condition-exclusive cell state (one-condition-only program, 80 markers, 3 seeds):** On a synthetic cell state present in only one condition (no within-state expression change), v0.3.3 calls **8, 8, 7** of 80 program genes at 0% vs. 30% (v0.3.2: 6, 6, 7), **34, 27, 17** at 0% vs. 10% (v0.3.2: 32, 9, 2), **10, 10, 10** at 30% vs. 0% (v0.3.2: 8, 34, 5), and **0, 0, 0** at 0.5% vs. 30% (v0.3.2: 8, 0, 0).
+- **Small unbalanced cohorts & single-cell runtime:** On Haber 2017 *Salmonella* (4 Control vs. 2 *Salmonella* mice), v0.3.3 calls **199** genes (16 local-only, 0 nonconv) vs. 966 (60 local-only) in v0.3.2; on Kang 2018 IFN-β `basis="auto"`, wall time increases from 75.6 s to **141.1 s** while calls rise from 1,165 to 1,967 (12/12 ISGs, nonconv 8 → 0).
+
+## Earlier releases (v0.3.1)
 
 - **All-zero-block exclusion & convergence fix:** excludes per-gene empty `(stratum, donor)` blocks in block-Schur Firth QLF and raises `max_iter` to 60, dropping Kang 2018 IFN-β non-convergence from 8,081 / 12,224 (66.1%) to 1 / 12,224 (0.008%) and per-stratum median non-convergence from 46% to 0.0%.
 - **Continuous-count kurtosis & Bell–McCaffrey cluster df (#4, @birnayt):** weights residual kurtosis by `mu^2 / (mu^2 + 25)` over full-support genes and uses contrast-invariant unit-variance cluster residuals with Bell–McCaffrey Satterthwaite df, fixing `d0_global` cap saturation on Kang IFN-β (100.0 → 11.65) and cutting unbalanced 2v10 null FPR from 13.8% to 7.5–8.2%.
@@ -129,7 +168,7 @@ On the independent open benchmark (`isocline==0.3.2` from PyPI, default `isoclin
 | Single-outlier collapse (2-cluster / gradient + outlier) | 17 → 1 / 12 → 1 (v0.2.0) | **20 → 21 / 13 → 14** | No collapse |
 | Random-intercept `G_eff / G` (10 × 10, ICC = 0.8) | 0.0092 (v0.2.0) | **1.0000** (4.10% FPR) | 109× fixed |
 
-### Null calibration and ground-truth recovery
+### Null calibration and ground-truth recovery (v0.2.0 / v0.3.1 historical baselines)
 
 False-positive rate on donor-shuffled nulls, with the number of genes at FDR < 0.05 in parentheses. Global pseudobulk sums all cells per donor (one total per donor); cluster pseudobulk runs R `edgeR-QLF` per default Leiden (`res = 1.0`) cluster with BH across cluster–gene tests. Cell-level comparators include Scanpy Wilcoxon and an in-house two-part hurdle test (not the R `MAST` package).
 
@@ -148,7 +187,7 @@ False-positive rate on donor-shuffled nulls, with the number of genes at FDR < 0
 | Opposing gradient / rare 1% (oracle coords) | 10,000 × 1,500 | 98.3% / 95.0% | **100.0% / 95.0%** (7 FP) | 0.0% / 0.0% (global) · **100.0% / 100.0%** (Leiden) |
 | Compositional 10× storm, bias / AUPRC | Bulk 6 × 2,000 | +0.028 / 0.935 | +0.031 / 0.933 (v0.3.0) | edgeR −0.209 / 0.833 |
 
-### Real biology
+### Real biology (v0.2.0 / v0.3.1 historical baselines)
 
 | Cohort | Scale | v0.2.0 | v0.3.1 | Incumbent |
 |---|---|---|---|---|
@@ -214,8 +253,8 @@ Figures 1–3 show v0.1.1 provenance plots; v0.2.0 and v0.3.1 numbers are in the
 3. **Unintegrated clinical biopsies:** single-split null checks are shown for Smillie UC (4.39%, 27 FDR) and Myocarditis; Kang control reports 4 random 4v4 donor splits (mean 2.28%, 3–6 FDR/split).
 4. **Within-stratum curvature:** on extreme confounded gradients (slope 1.5 with strong composition shift), piecewise-constant strata leave 44/50 gradient-null FDR calls (v0.3.0; background null FPR 9.0%).
 5. **50M-cell and CUDA scope:** 5.43 GB (K = 36) profiles the accumulator and 3-pass PCA on a repeated 100k CSR template; end-to-end `isocline.de()` ran live up to 10M cells (5.02 GB). `backend="cuda"` accelerates only `solve_firth_qlf`.
-6. **Numerical safeguards:** `eta in [-25, 25]`, leverage `h in [0, 0.999]`, `df_eff >= 0.5`, IRLS `max_iter = 25` (60 for block-Schur, step tol 1e-8 / 1e-7), SQUAREM `max_cycles = 20`, 121 × 91 NB moment table (`log10(mu) in [-6, 6]`, `log10(phi) in [-6, 3]`), non-integer check stride 64 (> 5% warning).
-7. **Manifold and EB constants:** complete donor graph `Da <= 32`, doubling-stride expander above; top-2,000 within-donor variable genes (`max_comps = 50` Gavish–Donoho); 1D Ward bisection (`max_axes = 5`, `min_leaf_cells = max(2*(p+1), 2*D)`, `min_split_cells = max(2*(p+1), 10*D, N//200)`, Ashman's D ≥ 6.0 split / < 6.0 rejoin, `max_strata = 128`, up to 6 smooth modes λ < 0.95); `psi_cell` clip 500.0; `mu^2 / (mu^2 + 25)` weighting in EB and donor kurtosis (`d0 in [0.5, 100]`, 98% Winsorization, `kappa4 in [0, 20]`).
+6. **Numerical safeguards:** `eta in [-25, 25]`, leverage `h in [0, 0.999]`, `df_eff >= 0.5`, IRLS `max_iter = 100` (120 for block-Schur, step tol 1e-8 / 1e-7), SQUAREM `max_cycles = 20`, 121 × 91 NB moment table (`log10(mu) in [-6, 6]`, `log10(phi) in [-6, 3]`), non-integer check stride 64 (> 5% warning).
+7. **Manifold and EB constants:** complete donor graph `Da <= 32`, doubling-stride expander above; top-2,000 within-donor empirical-NB Pearson residual genes (`phi_glob` from top-quartile `0.75` expressed genes, Grassmannian CS union with pooled Gavish–Donoho rank up to `max_comps = 50`, uniform unit-sphere norm for all `n >= 1` (mapping 1-axis embeddings onto two strata)); 1D Ward bisection (`max_axes = 5`, `min_leaf_cells = max(2*(p+1), 2*D)`, `min_split_cells = max(2*(p+1), 10*D, N//200)`, Ashman's D ≥ 6.0 split / < 6.0 rejoin, `max_strata = 128`, up to 6 `O(m)` smooth eigenvalue blocks λ < 0.95, gap `1e-2`); pair-zero-weighted `(1 - p_det)^2` `kappa_amp` and `psi_cell` clip 500.0 (10-molecule shrinkage); `mu^2 / (mu^2 + 25)` weighting in Stage B, EB, and donor kurtosis (`d0 in [0.5, 100]`, 98% Winsorization, `kappa4 in [0, 20]`).
 
 </details>
 
@@ -230,7 +269,7 @@ If you use Isocline in published work, please cite [`CITATION.cff`](CITATION.cff
   author  = {Tarashansky, Alexander},
   title   = {Isocline: Zero-Tuning Donor-Aware Continuous Single-Cell and Bulk Differential Expression},
   year    = {2026},
-  version = {0.3.1},
+  version = {0.3.3},
   url     = {https://github.com/openevidence/isocline},
   license = {MIT}
 }
