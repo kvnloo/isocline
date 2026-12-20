@@ -6,11 +6,18 @@ https://github.com/user-attachments/assets/42aa9c49-63d6-4386-b755-67e4f73e2cb3
 
 **Donor-aware continuous single-cell, mixed/blocked, and bulk RNA-seq differential expression with zero public-API tuning knobs.**
 
-Cell-level DE tests (Wilcoxon, t-test, hurdle models) ignore donor structure and yield 20–82% false positives on donor-shuffled nulls. Global pseudobulk (DESeq2, edgeR, limma-voom) stays calibrated across donors but erases continuous gradients and rare niches without upstream integration and clustering.
+Cell-level DE tests (Wilcoxon, t-test, hurdle models) ignore donor structure and yield 20–82% false positives on donor-shuffled nulls. Global pseudobulk (DESeq2, edgeR, limma-voom) stays calibrated across donors (and leads Isocline 0.3.2 on purified-cell-type bulk concordance, speed, and between-group depth shifts; see Known issues and Independent Open Benchmark), while erasing continuous gradients and rare niches without upstream integration and clustering.
 
 Isocline handles bulk RNA-seq, paired and repeated-measures cohorts, discrete cell-type DE and cluster-free continuous manifold DE with one donor-level count model. It supports design formulas (`~ condition + batch + sex + age`), arbitrary contrasts, `TREAT` fold-change thresholds, per-gene offsets and weights, and out-of-core `.h5ad`, Zarr and Dask inputs.
 
 ![Null calibration and compositional closure](figures/fig1_calibration_and_closure.png)
+
+
+## Known issues (0.3.2)
+
+- **DO NOT use v0.3.2 on full-length non-UMI counts (e.g. Smart-seq2):** On Tabula Muris Senis aging muscle Smart-seq2 counts (5 donor-label permutations), Isocline 0.3.2 calls a mean of **5,012.6 of 13,319 genes (37.6%, max 5,480, raw FPR 0.488)** as false positives at BH FDR < 0.05, compared with **102.2 of 13,319** for pseudobulk `edgeR-QLF` (~49× higher; raw FPR 0.125). On the real aging contrast, **1,423 of 13,319 genes (10.7%)** fail to converge.
+- **Between-group sequencing-depth differences produce hundreds of false calls:** When identical real Kong cells are thinned to create a 3-fold or 5-fold depth difference between groups, Isocline 0.3.2 calls **434 of 19,049** false positives at 3× (reversed B-vs-A: 434) and **1,088 of 19,049** at 5× (reversed B-vs-A: 1,088), whereas pseudobulk `edgeR-QLF` calls **0 of 19,049** at both 3× and 5× (and pseudobulk `DESeq2` calls 2 of 19,049 at both). Cell-level Scanpy Wilcoxon calls 16,541 / 17,495.
+- **Real UMI scRNA donor-permutation rate and runtime vs. pseudobulk `edgeR-QLF`:** Across 10 donor-label permutations, Isocline 0.3.2 calls a mean of **7.6 of 20,507** (max 28; wall time **141.2 s**) on Wilk and **14.2 of 19,049** (max 54; **138.1 s**) on Kong, vs. pseudobulk `edgeR-QLF` at **0.2** (**3.3 s**) and **0.1** (**2.8 s**), and `limma-voom` at **0.1** (pseudobulk `DESeq2` calls 60.2 [max 516] on Wilk and 27.6 on Kong).
 
 ## What's new in v0.3.1
 
@@ -95,6 +102,21 @@ res = isocline.bulk(
 
 ## Benchmarks
 
+### Independent Open Benchmark (v0.3.2, Audited)
+
+On the independent open benchmark (`isocline==0.3.2` from PyPI, default `isocline.bulk(..., formula='~ group')` and `isocline.de(..., basis='auto')`, exact matched-basis scoring):
+
+- **Wins — SEQC / MAQC-III TaqMan qPCR truth set (613 genes, 530 DE / 83 negative):** First on AUROC (**0.9399** vs. R incumbents 0.9173–0.9337), lowest FDP (**0.062** vs. 0.100–0.103), and highest tie-broken AUCC@200 (**0.795** vs. `edgeR-LRT` 0.759, `edgeR-QLF` 0.652, `DESeq2` 0.505); slightly lower TPR (0.977 vs. 0.987) and tied AUPRC (0.9857 vs. `edgeR-LRT` 0.9866).
+- **Wins — Schurch 2016 WT-vs-WT bulk null (50 splits):** **0.00 of 6,530** (max 0, 0/25 splits > 0) on both 6v6 and 12v12, whereas on 12v12 all 5 R incumbents have 2/25 tail bursts (`DESeq2` mean 80.60, max 1,268; `edgeR-QLF` mean 35.76, max 886; `limma-voom` mean 38.84, max 964).
+- **Wins — 3× compositional-shift pure-DA null (vs. global pseudobulk):** **31 of 19,049 (0.16%)** false positives vs. global pseudobulk `DESeq2` **5,647 of 19,049** and `edgeR-QLF` **6,588 of 19,049** (per-cell-type pseudobulk not run here).
+- **Wins — `muscat` multi-subpopulation benchmark (single simulation, 1,157 genes, cluster-free):** AUPRC 0.911, TPR 0.650, FDP 0.0152 (3/857 null FPs), beating all 5 global pseudobulk methods in every category — including opposite-sign `db` (**0.42** vs. 0.05–0.13) — and beating oracle cluster-level `edgeR-QLF` on `db` (**0.42** vs. 0.27; overall oracle TPR 0.667, FDP 0.0000).
+- **Wins — Determinism & invariants:** Deterministic (no RNG; 0/13,319 flips across 5 seeds), row/column shuffle invariant (max |dp| 1.88e-10 / 1.54e-10, 0/3,000 flips), and passes wide-input D = 32,768 / 36,601 on CPU (9.1–11.3 s) and CUDA H100 (14.8–17.6 s, 41 MB VRAM); Poisson-redraw Wilk null 0 / 0 both orders.
+- **Losses — Purified single-cell-type bulk concordance (Squair 2021, 5 verified paired studies, tie-broken AUCC@500 vs. bulk `edgeR`):** Isocline scores **0.217**, behind every pseudobulk method: `edgeR-LRT` 0.277, `edgeR-QLF` 0.273, `DESeq2` 0.264, `limma-trend` 0.255, and `limma-voom` 0.242 (ahead of cell-level Wilcoxon 0.212; 114 non-converged genes on `CanoGamez2020_memory-iTreg`, AUROC 0.490).
+- **Losses — Bulk RNA-seq power under point-null truth (Schurch 2016 & Bottomly 2011):** On Schurch 12v12 (`T = 0.0`, 5,080 consensus DE genes), Isocline TPR is **0.432** (AUROC 0.881) vs. **0.798–0.803** (AUROC 0.932–0.938, FDP 0.020–0.023) for all 5 R incumbents (roughly half the power). On Bottomly 2011 (3,394 3-way consensus DE genes), Isocline recovers **0.741** (2,589 calls) vs. **0.992–1.000** for `DESeq2`/`edgeR`/`limma`.
+
+---
+
+
 ### Mathematical invariants and v0.3.1 fixes
 
 | Benchmark | Earlier release | v0.3.1 | Change |
@@ -102,7 +124,7 @@ res = isocline.bulk(
 | Kang 2018 IFN-β non-convergence (`block="replicate"`) | 8,081 / 12,224 (v0.3.0) | **1 / 12,224** (0.0% med/stratum) | 8,081× drop |
 | Kang 2018 IFN-β global `d0_global` / `kappa4` | 100.0 cap / 3.182 (v0.3.0) | **11.65 / 0.000** (12/12 ISGs) | Finite calibration |
 | Unbalanced 2v10 / 3v9 Gaussian global null FPR | 13.8% / 8.7% (v0.3.0) | **7.5–8.2% / 6.5–6.8%** (κ₄ 0.11 / 0.13) | Bell–McCaffrey df |
-| Unequal-depth NB gauge bias (20× depth, φ = 1.0) | −2.747 log2FC (v0.2.0) | **−0.101 log2FC** | 27× lower bias |
+| Unequal-depth synthetic NB gauge bias (20× depth, φ = 1.0; single-gene, see Known issues for 3×/5× scRNA thinning) | −2.747 log2FC (v0.2.0) | **−0.101 log2FC** | 27× lower bias |
 | Scaled-NB deviance moments (k = 10, φ = 1.0) | −37.7% E / −87.1% V (v0.2.0) | **0.00% E / 0.00% V** | Exact invariance |
 | Single-outlier collapse (2-cluster / gradient + outlier) | 17 → 1 / 12 → 1 (v0.2.0) | **20 → 21 / 13 → 14** | No collapse |
 | Random-intercept `G_eff / G` (10 × 10, ICC = 0.8) | 0.0092 (v0.2.0) | **1.0000** (4.10% FPR) | 109× fixed |
