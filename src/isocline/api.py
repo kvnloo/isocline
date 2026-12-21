@@ -368,6 +368,30 @@ def _first_occurrence_positions(codes: np.ndarray, n_unique: int) -> np.ndarray:
     return first
 
 
+def _drop_unused_categories(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    for col in out.columns:
+        if isinstance(out[col].dtype, pd.CategoricalDtype):
+            out[col] = out[col].cat.remove_unused_categories()
+    return out
+
+
+def _subset_optional_dg_matrix(mat, present_mask: np.ndarray, present_ids: list[str], n_meta: int, G: int):
+    if mat is None or bool(np.all(present_mask)):
+        return mat
+    if isinstance(mat, pd.DataFrame) and len(mat) == n_meta:
+        idx_str = mat.index.astype(str)
+        if not idx_str.has_duplicates and set(present_ids).issubset(set(idx_str)):
+            out = mat.copy()
+            out.index = idx_str
+            return out.loc[present_ids]
+        return mat.iloc[np.flatnonzero(present_mask)]
+    arr = np.asarray(mat)
+    if arr.ndim == 2 and arr.shape == (n_meta, G):
+        return arr[present_mask]
+    return mat
+
+
 def _validate_optional_dg_matrix(mat, D: int, G: int, name: str, nonneg: bool = False) -> np.ndarray | None:
     if mat is None:
         return None
@@ -405,15 +429,18 @@ def bulk(
     if isinstance(counts, pd.DataFrame):
         if gene_names is None:
             gene_names = [str(g) for g in counts.columns]
+        if metadata.index.has_duplicates:
+            dups = pd.Index(metadata.index[metadata.index.duplicated()]).unique().tolist()[:5]
+            raise ValueError(f"metadata.index contains duplicate sample IDs: {dups}.")
         sample_ids = list(counts.index)
         if not set(sample_ids).issubset(set(metadata.index)):
             missing = sorted(set(sample_ids) - set(metadata.index))[:5]
             raise ValueError(f"counts sample index does not match metadata.index (e.g. missing {missing}).")
-        meta_aligned = metadata.loc[sample_ids]
+        meta_aligned = _drop_unused_categories(metadata.loc[sample_ids])
         Y = np.asarray(counts.values, dtype=np.float64)
     else:
         Y = counts
-        meta_aligned = metadata
+        meta_aligned = _drop_unused_categories(metadata)
         if gene_names is None:
             gene_names = [f"G{g}" for g in range(Y.shape[1])]
         else:
@@ -552,18 +579,26 @@ def de(
                     "`sample_id`) and pass `block='patient'` for O(G*D*p^2) block-Schur or random-intercept modeling."
                 )
     else:
-        uniq_donors = list(donor_metadata.index.astype(str))
+        meta_ids = donor_metadata.index.astype(str)
+        if meta_ids.has_duplicates:
+            dups = pd.Index(meta_ids[meta_ids.duplicated()]).unique().tolist()[:5]
+            raise ValueError(f"donor_metadata.index contains duplicate donor IDs: {dups}.")
         codes_raw, uniques_raw = pd.factorize(donor_col, sort=False)
         uniq_strs = [str(u) for u in uniques_raw]
-        d_map = {d: i for i, d in enumerate(uniq_donors)}
-        missing = sorted(set(uniq_strs) - set(uniq_donors))[:5]
+        present_set = set(uniq_strs)
+        missing = sorted(present_set - set(meta_ids))[:5]
         if missing:
             raise ValueError(f"Donors in adata.obs[{donor_key!r}] missing from donor_metadata.index: {missing}.")
+        present_mask = np.fromiter((d in present_set for d in meta_ids), dtype=bool, count=len(meta_ids))
+        uniq_donors = [d for d, keep in zip(meta_ids, present_mask) if keep]
+        d_map = {d: i for i, d in enumerate(uniq_donors)}
         remap = np.array([d_map[u] for u in uniq_strs], dtype=np.int64)
         donor_idx = remap[codes_raw]
         D = len(uniq_donors)
-        meta_donor = donor_metadata.copy()
+        meta_donor = _drop_unused_categories(donor_metadata.iloc[np.flatnonzero(present_mask)])
         meta_donor.index = uniq_donors
+        offset = _subset_optional_dg_matrix(offset, present_mask, uniq_donors, len(meta_ids), G)
+        weights = _subset_optional_dg_matrix(weights, present_mask, uniq_donors, len(meta_ids), G)
         X, X0, X1, coef_cols, _ = build_design_and_contrast(meta_donor, formula, contrast)
     p, p0, q = X.shape[1], X0.shape[1], X1.shape[1]
 
