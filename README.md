@@ -238,6 +238,9 @@ Figures 1–3 show v0.1.1 provenance plots; v0.2.0 and v0.3.1 numbers are in the
 
 ## Limitations
 
+- Known issue (0.3.3): `lfsr` and `log2fc_shrunk` can fail when all fold changes are shifted slightly in one direction. In one report, 5 of 25 label shuffles of a real dataset called 93 to 100% of genes at `lfsr < 0.05`, and many shrunken fold changes had the wrong sign. Use `padj` and `log2fc` until this is fixed.
+- Known issue (0.3.3): On small paired cohorts, passing `block="patient"` without a patient term in the formula can fall back to a random-intercept fit when a stratum has only one complete pair, producing false calls. Include the patient term in the formula for within-patient contrasts.
+
 - Against global pseudobulk on well-mixed donor nulls (e.g. Smillie 2019 UC: edgeR 0 vs Isocline 27 FDR calls; Kang control: edgeR 5.84% is nominal), Isocline's primary advantage is sub-cluster and continuous-gradient resolution without manual clustering, while against single-cell tests its advantage is donor-level calibration.
 - On oracle-integrated coordinates, Leiden cluster-level `edgeR-QLF` matches Isocline on gradients and rare niches (100% / 100%), whereas on unintegrated textbook PCA donor effects split Leiden clusters (0/15 clusters testable vs Isocline 96.7% / 71.7%).
 - The random-intercept model assumes equal within-donor correlation rather than nested random slopes such as `(1 + time | donor)`, with 6.46% mean null FPR on unbalanced ICC = 0.8 tests.
