@@ -768,10 +768,13 @@ def de(
     calibrated donor-clustered equal-weight cross-state summary (reducing identically to ``pval``
     when ``K = 1`` or for multi-coefficient contrasts ``q >= 2``), while primary inference uses ``pval`` and ``padj``.
 
-    When ``block`` is given, the cohort block mode (``fixed_schur`` vs ``random_intercept``) is resolved once
-    across all active ``(stratum, block)`` observations and enforced consistently across per-stratum and joint
-    fits. In a fixed-block cohort, strata without within-block residual degrees of freedom stay marginally
-    untested (``stratum_pval = 1.0``, ``stratum_log2fc = NaN``) while still pooling df in the joint global fit.
+    When ``block`` is given with ``strata_key=`` or an explicit embedding ``basis=`` and at least two usable
+    strata, the cohort block mode (``fixed_schur`` vs ``random_intercept``) is resolved once across all active
+    ``(stratum, block)`` observations and enforced consistently across per-stratum and joint fits. In such a
+    fixed-block cohort, strata without within-block residual degrees of freedom, including those with zero
+    complete within-patient pairs, stay marginally untested (``stratum_pval = 1.0``, ``stratum_log2fc = NaN``)
+    while still pooling df in the joint global fit. The default ``basis="auto"`` path does neither: each state
+    resolves its own block mode from its own donors.
     """
     t0 = time.perf_counter()
     b = resolve_backend(backend)

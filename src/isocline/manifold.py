@@ -690,7 +690,7 @@ def diffuse_stratum_fields(
         dc = Kc_v.sum(axis=1)
         inv_dc = np.where(dc > 1e-12, 1.0 / np.maximum(dc, 1e-12), 0.0)
         Pc = inv_dc[:, None] * Kc_v
-        cols = which == j
+        cols = which.ravel() == j  # NumPy 2.0.0 returns a 2-D inverse when axis is given
         v = np.where(src_j[:, None], vals[:, cols], 0.0)
         reached = src_j.copy()
         for _ in range(n_smooth):

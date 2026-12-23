@@ -3148,7 +3148,8 @@ def fit_joint_stratum_global(
     # Compute cluster-level donor kurtosis on unit-variance, contrast-order-invariant cluster residuals r_cl_store
     if B_info - X_cl_k4.shape[1] >= 2:
         kappa4_clus, _ = signal_free_kurtosis_and_geff(
-            r_cl_store[info_cl], np.ones((B_info, Ge)), X_cl_k4[info_cl], mean_mu_eff=mean_mu_all,
+            r_cl_store if B_info == B_cl else r_cl_store[info_cl],
+            np.ones((B_info, Ge)), X_cl_k4[info_cl], mean_mu_eff=mean_mu_all,
         )
     else:
         kappa4_clus = max(float(kappa4_prior), 0.0)

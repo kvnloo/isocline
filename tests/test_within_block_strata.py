@@ -321,6 +321,23 @@ def test_cell_isoclines_combines_blank_unsupported_and_untested_strata():
     assert np.isnan(cells[3]).all()
 
 
+@pytest.mark.parametrize("inverse_shape", [(-1,), (1, -1)])
+def test_diffusion_accepts_1d_and_2d_unique_inverse(monkeypatch, inverse_shape):
+    from isocline.manifold import diffuse_stratum_fields
+
+    # np.unique(..., axis=1, return_inverse=True) returns a (1, G) inverse on NumPy 2.0.0 and a 1-D one elsewhere.
+    real_unique = np.unique
+
+    def unique(*args, **kwargs):
+        patterns, which = real_unique(*args, **kwargs)
+        return patterns, which.reshape(inverse_shape)
+
+    monkeypatch.setattr(np, "unique", unique)
+    vals = np.array([[2.0, 1.0, np.nan, 6.0], [4.0, np.nan, np.nan, 0.0]])
+    fields = diffuse_stratum_fields(vals, None, K_coarse=np.ones((2, 2)), n_smooth=2)
+    np.testing.assert_allclose(fields, [[3.0, 1.0, np.nan, 3.0], [3.0, 1.0, np.nan, 3.0]])
+
+
 def test_continuous_between_block_covariate_rounding_not_treated_as_within_block():
     from isocline.math_core import within_block_design
 
