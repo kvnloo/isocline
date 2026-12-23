@@ -745,6 +745,74 @@ def _binned_median_trend(x_vals: np.ndarray, y_vals: np.ndarray, max_bins: int =
     return np.full(n, float(np.median(y_vals)), dtype=np.float64), False
 
 
+def _block_center(M: np.ndarray, blk: np.ndarray, n_blk: int, cnt: np.ndarray):
+    """Subtract block means from M in O(n * p), returning (M_centered, block_means)."""
+    bm = np.zeros((n_blk, M.shape[1]), dtype=np.float64)
+    np.add.at(bm, blk, M)
+    bm /= cnt[:, None]
+    return M - bm[blk], bm
+
+
+def _dispersion_design(Xa: np.ndarray, block_id=None):
+    """Precompute block-centering indices, orthonormal design basis Q, leverage diagonal, and residual df."""
+    Da, p = Xa.shape
+    if block_id is not None:
+        _, bid_a = np.unique(block_id, return_inverse=True)
+        B_a = int(np.max(bid_a)) + 1
+        m_b = np.maximum(np.bincount(bid_a, minlength=B_a).astype(np.float64), 1.0)
+        X_bc, _ = _block_center(Xa, bid_a, B_a, m_b)
+        x_orig_scale = np.max(np.abs(Xa), axis=0)
+        x_bc_max = np.max(np.abs(X_bc), axis=0)
+        nz_bc = (x_orig_scale > 0.0) & (x_bc_max > 1e-12 * np.maximum(x_orig_scale, 1e-300))
+        if np.any(nz_bc):
+            X_bc_n = X_bc[:, nz_bc] / x_bc_max[nz_bc][None, :]
+            X_bc_n = X_bc_n / np.maximum(np.linalg.norm(X_bc_n, axis=0, keepdims=True), 1e-300)
+            u_x, s_x, _ = np.linalg.svd(X_bc_n, full_matrices=False)
+            rk = int(np.sum(s_x > 1e-8 * max(float(s_x[0]) if len(s_x) else 0.0, 1e-12)))
+            Q = u_x[:, :rk]
+        else:
+            rk = 0
+            Q = np.empty((Da, 0), dtype=np.float64)
+        h_diag = (1.0 / m_b[bid_a]) + (np.sum(Q ** 2, axis=1) if rk > 0 else 0.0)
+        return bid_a, B_a, m_b, Q, h_diag, max(Da - B_a - rk, 1)
+    Q, _ = np.linalg.qr(Xa, mode="reduced")
+    return None, 0, None, Q, np.sum(Q ** 2, axis=1), max(Da - p, 1)
+
+
+def _dispersion_moments(Ca, La, ka, phi_cell_a, off_a, design):
+    """Per-gene moment estimate of the donor dispersion from a precomputed `_dispersion_design`."""
+    bid_a, B_a, m_b, Q, h_diag, nu = design
+    y_init = np.log((Ca + 0.5 * ka[:, None]) / La[:, None]) - off_a
+    if bid_a is not None:
+        y_bc, y_bm = _block_center(y_init, bid_a, B_a, m_b)
+        eta_hat = y_bm[bid_a] + (Q @ (Q.T @ y_bc) if Q.shape[1] > 0 else 0.0)
+    else:
+        eta_hat = Q @ (Q.T @ y_init)
+
+    mu0 = La[:, None] * np.exp(np.clip(eta_hat + off_a, -20.0, 20.0))
+    one_m_h = np.maximum(1.0 - h_diag, 0.05)[:, None]
+    ss_num = np.sum((Ca - mu0) ** 2 - one_m_h * (ka[:, None] * mu0 + phi_cell_a * (mu0 ** 2)), axis=0)
+    ss_den = np.sum(one_m_h * (mu0 ** 2), axis=0)
+    tau2_mom = np.where(ss_den > 1e-12, np.maximum(0.0, ss_num / np.maximum(ss_den, 1e-12)), 0.05)
+    return tau2_mom, nu
+
+
+def _smooth_dispersion_moments(tau2_mom, nu, expr, log_mean):
+    """Smooth the moment estimates of the expressed genes over their log mean (`log_mean` covers expressed genes only)."""
+    tau2_trend = np.full(len(tau2_mom), 0.05, dtype=np.float64)
+    if int(np.sum(expr)) >= 20:
+        t_raw = np.maximum(tau2_mom[expr], 1e-12)
+        med_to_mean = 1.0 / max((1.0 - 2.0 / (9.0 * nu)) ** 3, 0.4)
+        tr, ok = _binned_median_trend(log_mean, t_raw, max_bins=10, min_per_bin=8, trim=(0.10, 0.90))
+        if ok:
+            tau2_trend[expr] = np.maximum(tr, 1e-12)
+        else:
+            tau2_trend[expr] = max(float(np.median(t_raw) * med_to_mean), 1e-12)
+    else:
+        tau2_trend[:] = max(float(np.median(tau2_mom[expr])) if np.any(expr) else 0.05, 1e-12)
+    return tau2_trend
+
+
 def fit_smooth_dispersion_trend(
     C_dg, L_d, kappa_d, rho_d, psi_g, gamma_d, X, offset_dg=None, block_id=None, phi_cell_override=None,
 ):
@@ -768,63 +836,11 @@ def fit_smooth_dispersion_trend(
         else ra[:, None] * psi_g[None, :]
     )
 
-    y_init = np.log((Ca + 0.5 * ka[:, None]) / La[:, None]) - off_a
-    if block_id is not None:
-        _, bid_a = np.unique(block_id[active], return_inverse=True)
-        B_a = int(np.max(bid_a)) + 1
-        m_b = np.maximum(np.bincount(bid_a, minlength=B_a).astype(np.float64), 1.0)
-        y_bm = np.zeros((B_a, G), dtype=np.float64)
-        np.add.at(y_bm, bid_a, y_init)
-        y_bm /= m_b[:, None]
-        y_bc = y_init - y_bm[bid_a]
-        X_bc = X[active].copy()
-        for bi in range(B_a):
-            mb = (bid_a == bi)
-            if np.any(mb):
-                X_bc[mb] -= X_bc[mb].mean(axis=0, keepdims=True)
-        x_orig_scale = np.max(np.abs(X[active]), axis=0)
-        x_bc_max = np.max(np.abs(X_bc), axis=0)
-        nz_bc = (x_orig_scale > 0.0) & (x_bc_max > 1e-12 * np.maximum(x_orig_scale, 1e-300))
-        if np.any(nz_bc):
-            X_bc_n = X_bc[:, nz_bc] / x_bc_max[nz_bc][None, :]
-            X_bc_n = X_bc_n / np.maximum(np.linalg.norm(X_bc_n, axis=0, keepdims=True), 1e-300)
-            u_x, s_x, _ = np.linalg.svd(X_bc_n, full_matrices=False)
-            rk = int(np.sum(s_x > 1e-8 * max(float(s_x[0]) if len(s_x) else 0.0, 1e-12)))
-            Q = u_x[:, :rk]
-        else:
-            rk = 0
-            Q = np.empty((Da, 0), dtype=np.float64)
-        eta_hat = y_bm[bid_a] + (Q @ (Q.T @ y_bc) if rk > 0 else 0.0)
-        h_diag = (1.0 / m_b[bid_a]) + (np.sum(Q ** 2, axis=1) if rk > 0 else 0.0)
-        nu = max(Da - B_a - rk, 1)
-    else:
-        Q, _ = np.linalg.qr(X[active], mode="reduced")
-        eta_hat = Q @ (Q.T @ y_init)
-        h_diag = np.sum(Q ** 2, axis=1)
-        nu = max(Da - p, 1)
-
-    mu0 = La[:, None] * np.exp(np.clip(eta_hat + off_a, -20.0, 20.0))
-    one_m_h = np.maximum(1.0 - h_diag, 0.05)[:, None]
-    ss_num = np.sum((Ca - mu0) ** 2 - one_m_h * (ka[:, None] * mu0 + phi_cell_a * (mu0 ** 2)), axis=0)
-    ss_den = np.sum(one_m_h * (mu0 ** 2), axis=0)
-    tau2_mom = np.where(ss_den > 1e-12, np.maximum(0.0, ss_num / np.maximum(ss_den, 1e-12)), 0.05)
-
-    tot_g = Ca.sum(axis=0)
-    expr = tot_g > 0
-    tau2_trend = np.full(G, 0.05, dtype=np.float64)
-    if int(np.sum(expr)) >= 20:
-        lm = np.log1p(np.mean(Ca[:, expr] / La[:, None], axis=0) * np.median(La))
-        t_raw = np.maximum(tau2_mom[expr], 1e-12)
-        med_to_mean = 1.0 / max((1.0 - 2.0 / (9.0 * nu)) ** 3, 0.4)
-        tr, ok = _binned_median_trend(lm, t_raw, max_bins=10, min_per_bin=8, trim=(0.10, 0.90))
-        if ok:
-            tau2_trend[expr] = np.maximum(tr, 1e-12)
-        else:
-            tau2_trend[expr] = max(float(np.median(t_raw) * med_to_mean), 1e-12)
-    else:
-        tau2_trend[:] = max(float(np.median(tau2_mom[expr])) if np.any(expr) else 0.05, 1e-12)
-
-    return tau2_trend
+    disp_design = _dispersion_design(X[active], None if block_id is None else block_id[active])
+    tau2_mom, nu = _dispersion_moments(Ca, La, ka, phi_cell_a, off_a, disp_design)
+    expr = Ca.sum(axis=0) > 0
+    log_mean = np.log1p(np.mean(Ca[:, expr] / La[:, None], axis=0) * np.median(La))
+    return _smooth_dispersion_moments(tau2_mom, nu, expr, log_mean)
 
 
 def pairwise_hodge_gauge(
@@ -1009,16 +1025,60 @@ def _score_influence_matrix(
         B_T = sp.csr_matrix((np.ones(Da, dtype=np.float64), (np.arange(Da), inv_b)), shape=(Da, B_a))
         sw = np.sqrt(np.maximum(w_full.T, 0.0))
         FX_w = (Finv_c @ Xa.T) * sw[:, None, :]
-        rho_c = np.clip(re_rho_g, 0.0, 0.99)
-        omr = np.maximum(1.0 - rho_c, 1e-6)[:, None]
-        eta_gb = (m_b[None, :] * rho_c[:, None]) / (1.0 + (m_b[None, :] - 1.0) * rho_c[:, None])
+        rho_c = np.clip(re_rho_g, 0.0, 1.0 - 1e-10)
+        omr = np.maximum(1.0 - rho_c, 1e-10)[:, None]
+        bet_scale = 1.0 / (1.0 + (m_b[None, :] - 1.0) * rho_c[:, None])
         A = np.empty_like(FX_w)
         for i in range(q):
             bmean = (FX_w[:, i, :] @ B_T) / m_b[None, :]
-            rinv_v = (FX_w[:, i, :] - (eta_gb * bmean)[:, inv_b]) / omr
+            bm_d = bmean[:, inv_b]
+            rinv_v = (FX_w[:, i, :] - bm_d) / omr + (bet_scale * bmean)[:, inv_b]
             A[:, i, :] = rinv_v * sw
         return A
     return (Finv_c @ Xa.T) * w_full.T[:, None, :]
+
+
+def _re_gls_cluster_vpe(
+    Finv_full: np.ndarray, Xa: np.ndarray, w_full: np.ndarray,
+    bid_a: np.ndarray, re_rho_g: np.ndarray, cl_a: np.ndarray, p0: int,
+) -> np.ndarray:
+    """Exact E[sum_c psi_c^2] / s2 for Fuller-Battese whitened GLS cluster influences across all q >= 1."""
+    Da, Ge = w_full.shape
+    p = Xa.shape[1]
+    q = p - p0
+    _, inv_b = np.unique(bid_a, return_inverse=True)
+    B = int(np.max(inv_b)) + 1
+    m_b = np.maximum(np.bincount(inv_b, minlength=B).astype(np.float64), 1.0)
+    B_mean = sp.csr_matrix((1.0 / m_b[inv_b], (inv_b, np.arange(Da))), shape=(B, Da))
+    _, inv_c = np.unique(cl_a, return_inverse=True)
+    Bc = int(np.max(inv_c)) + 1
+    C_sp = sp.csr_matrix((np.ones(Da, dtype=np.float64), (inv_c, np.arange(Da))), shape=(Bc, Da))
+    v_pe = np.empty(Ge, dtype=np.float64)
+    blk = 256
+    for s in range(0, Ge, blk):
+        e = min(Ge, s + blk)
+        gc = e - s
+        rc = np.clip(re_rho_g[s:e], 0.0, 1.0 - 1e-10)
+        sc = 1.0 / np.sqrt(1.0 - rc)
+        b_sc = 1.0 / np.sqrt(1.0 + (m_b[:, None] - 1.0) * rc[None, :])
+        sw = np.sqrt(np.maximum(w_full[:, s:e], 0.0))
+        X_wh = np.empty((Da, gc, p), dtype=np.float64)
+        for k in range(p):
+            xw_k = Xa[:, k:k + 1] * sw
+            bm_k = B_mean @ xw_k
+            X_wh[:, :, k] = sc[None, :] * (xw_k - bm_k[inv_b]) + (b_sc * bm_k)[inv_b]
+        Finv_s = Finv_full[s:e]
+        a_tilde = np.einsum("gik,dgk->gid", Finv_s[:, p0:, :], X_wh, optimize=True)
+        term1 = np.sum(a_tilde ** 2, axis=(1, 2))
+        term2 = np.zeros(gc, dtype=np.float64)
+        for i in range(q):
+            ai = a_tilde[:, i, :].T
+            tc = np.empty((Bc, gc, p), dtype=np.float64)
+            for k in range(p):
+                tc[:, :, k] = C_sp @ (ai * X_wh[:, :, k])
+            term2 += np.einsum("cgk,gkl,cgl->g", tc, Finv_s, tc, optimize=True)
+        v_pe[s:e] = np.maximum(term1 - term2, 0.0) / float(q)
+    return v_pe
 
 
 def _contract_gauge_variance_od(
@@ -1882,15 +1942,50 @@ def _normalize_gene_weights(wt_raw: np.ndarray) -> tuple[np.ndarray, np.ndarray]
     return wt_out, has_w
 
 
+def _re_gls_block_df(
+    Q_X: np.ndarray, B_ind, BQ: np.ndarray, m_b: np.ndarray, p: int, Da: int, B: int,
+    rho_fit: np.ndarray | None = None,
+):
+    """Exact between-block and within-block residual df for OLS (`rho_fit=None`) or exchangeable GLS (`rho_fit`).
+
+    For GLS hat matrix H = X F^{-1} X^T R^{-1} with R = (1 - rho) I + rho B^T B and W = I - P_B:
+      E[ss_within] / sigma^2 = (1 - rho) * [(Da - B) - tr(W H)],  tr(W H) = tr((S_w + F_b(rho))^{-1} S_w),
+    where S_w = Q_X^T W Q_X and F_b(rho) = (1 - rho) * sum_b (bq_b bq_b^T) / (m_b * (1 + (m_b - 1) * rho)).
+    """
+    m_safe = np.maximum(m_b, 1.0)
+    p_between_ols = float(np.clip(np.sum((BQ ** 2) / m_safe[:, None]), 1.0, float(min(p, B))))
+    p_within_ols = max(0.0, float(p) - p_between_ols)
+    df_between_raw = float(B) - p_between_ols
+    df_within_raw = float(Da - B) - p_within_ols
+    if rho_fit is not None and p_within_ols > 1e-8:
+        rf = np.clip(np.asarray(rho_fit, dtype=np.float64), 0.0, 1.0 - 1e-10)
+        S_w = Q_X.T @ (Q_X - B_ind.T @ (BQ / m_safe[:, None]))
+        F_b = np.einsum(
+            "bi,bj,gb->gij", BQ, BQ, (1.0 - rf[:, None]) / (m_safe * (1.0 + (m_safe - 1.0) * rf[:, None])),
+            optimize=True,
+        )
+        p_within_g = np.clip(
+            np.trace(np.linalg.solve(S_w[None] + F_b, np.broadcast_to(S_w, F_b.shape)), axis1=1, axis2=2),
+            0.0,
+            float(p),
+        )
+        p_between_g = float(p) - p_within_g
+        df_between = np.maximum(float(B) - p_between_g, 1.0)
+        df_within = np.maximum(float(Da - B) - p_within_g, 1e-8)
+        return df_between, df_within, df_between_raw, df_within_raw
+    return df_between_raw, df_within_raw, df_between_raw, df_within_raw
+
+
 def _estimate_block_random_intercept_var_infl(
     res_std: np.ndarray, w_full: np.ndarray, Xa: np.ndarray, Finv_full: np.ndarray,
-    block_id: np.ndarray, p0: int,
+    block_id: np.ndarray, p0: int, rho_fit: np.ndarray | None = None,
 ):
     """Exchangeable random-intercept correlation estimation (limma::duplicateCorrelation / dream equivalent).
 
-    Computes exact between-block and within-block design ranks for unbiased ANOVA ICC estimation,
-    exact WLS sandwich variance inflation Var_exch(beta_c) / Var_ind(beta_c), exact residual
-    expectation correction tr((I - H) R(rho)) / (Da - p), and donor-bounded effective residual df.
+    Computes exact between-block and within-block design ranks for unbiased ANOVA ICC estimation
+    (accounting for the GLS hat matrix when `rho_fit` is provided), an exact identifiability guard
+    when `df_within_raw < 1` or `df_between_raw < 1`, and contrast-subspace Welch-Satterthwaite
+    effective residual df.
     """
     Da, Ge = res_std.shape
     p = Xa.shape[1]
@@ -1902,20 +1997,15 @@ def _estimate_block_random_intercept_var_infl(
 
     m_b = np.bincount(inv_b, minlength=B).astype(np.float64)
     B_ind = sp.csr_matrix((np.ones(Da, dtype=np.float64), (inv_b, np.arange(Da))), shape=(B, Da))
-    # Exact trace decomposition of H = Q_X Q_X^T onto block-mean subspace P_B = B^T diag(1/m_b) B:
-    # p_between = tr(H P_B) in [1, min(p, B)], p_within = p - p_between -> df_between + df_within == Da - p identically!
     Q_X, _ = np.linalg.qr(Xa, mode="reduced")
     BQ = B_ind @ Q_X  # (B, p)
-    p_between = float(np.clip(np.sum((BQ ** 2) / np.maximum(m_b[:, None], 1.0)), 1.0, float(min(p, B))))
-    p_within = max(0.0, float(p) - p_between)
-    df_between_raw = float(B) - p_between
-    df_within_raw = float(Da - B) - p_within
+    df_between, df_within, df_between_raw, df_within_raw = _re_gls_block_df(
+        Q_X, B_ind, BQ, m_b, p, Da, B, rho_fit=rho_fit,
+    )
     # Exact identifiability guard: separating sigma^2_within from sigma^2_between requires >= 1 residual df each
     # (e.g. a single complete pair plus single-visit patients has df_within_raw < 1 -> fall back to unblocked OLS).
     if df_within_raw < 1.0 - 1e-9 or df_between_raw < 1.0 - 1e-9:
         return np.ones(Ge, dtype=np.float64), 0.0, float(Da - p), np.zeros(Ge, dtype=np.float64)
-    df_between = df_between_raw
-    df_within = df_within_raw
 
     # Exact one-way ANOVA on standardized working residuals using unbiased residual df denominators!
     sum_b = np.zeros((B, Ge), dtype=np.float64)
@@ -1924,8 +2014,8 @@ def _estimate_block_random_intercept_var_infl(
     grand_m = np.mean(res_std, axis=0, keepdims=True)
     ss_between = np.sum(m_b[:, None] * ((mean_b - grand_m) ** 2), axis=0)
     ss_within = np.sum((res_std - mean_b[inv_b]) ** 2, axis=0)
-    ms_between = ss_between / float(df_between)
-    ms_within = ss_within / float(df_within)
+    ms_between = ss_between / df_between
+    ms_within = ss_within / df_within
     m0 = float((Da - np.sum(m_b ** 2) / Da) / max(B - 1, 1))
     # Unbiased pooled-ANOVA consensus ICC (avoids negative small-df median bias of F(df_between, df_within)!)
     # Normalize each gene's MS by its total variance scale so all genes contribute equally to the pooled consensus
@@ -1946,7 +2036,7 @@ def _estimate_block_random_intercept_var_infl(
     if int(np.sum(valid_f)) >= 4:
         log_f = log_f_raw[valid_f]
         v_obs = float(np.var(log_f, ddof=1))
-        v_samp = float(special.polygamma(1, 0.5 * df_between) + special.polygamma(1, 0.5 * df_within))
+        v_samp = float(np.mean(special.polygamma(1, 0.5 * df_between) + special.polygamma(1, 0.5 * df_within)))
         w_eb = max(0.0, v_obs - v_samp) / max(v_obs, v_samp, 1e-12)
     else:
         w_eb = 0.0
@@ -1954,14 +2044,7 @@ def _estimate_block_random_intercept_var_infl(
     excess_eb = np.maximum(np.exp(log_f_eb) - 1.0, 0.0)
     rho_g = np.clip(excess_eb / (excess_eb + m0_safe), 0.0, 1.0 - 1e-10)
 
-    # Exact WLS sandwich variance inflation using true influence A[g, i, d] = (Finv_c[g] @ X^T)[i, d] * sqrt(w[d, g]):
-    # Under Cov(z_g) = R(rho_g) = (1 - rho_g) I + rho_g B B^T:
-    #   Var_exch(beta_c) = (1 - rho_g) Finv_cc + rho_g * sum_b a_b a_b^T
-    # where a_b[g, i] = sum_{d in b} A[g, i, d]!
     nu_ind = max(float(Da - p), 1.0)
-    # Smooth donor-bounded effective residual df (conservative lower bound) for block-exchangeable contrast variance:
-    # At rho = 0 -> (Da - p); for any positive intra-block correlation rho > 0, donor-level mean squares dominate
-    # with effective df smoothly transitioning as (1 - rho)^2 / (1 + (m0 - 1) * rho)^2 toward (B - p_between)!
     # Exact contrast-subspace Welch-Satterthwaite effective residual df under exchangeable GLS:
     # Decompose orthogonalized contrast columns X_c_perp into between-block and within-block Fisher info.
     X0_m = Xa[:, :p0]
@@ -1982,8 +2065,9 @@ def _estimate_block_random_intercept_var_infl(
     df_b_eff = df_between + w_pool * df_within
     df_w_eff = df_within + w_pool * df_between
     nu_sat = 1.0 / np.maximum((f_b * f_b) / df_b_eff + (f_w * f_w) / df_w_eff, 1e-12)
-    nu_re = np.clip(nu_sat, min(df_between, df_within), nu_ind)
-    df_ratio = np.clip(nu_re / nu_ind, min(df_between, df_within) / nu_ind, 1.0)
+    df_min = np.minimum(df_between, df_within)
+    nu_re = np.clip(nu_sat, df_min, nu_ind)
+    df_ratio = np.clip(nu_re / nu_ind, df_min / nu_ind, 1.0)
     return df_ratio, rho_med, float(np.median(nu_re)), rho_g
 
 
@@ -2128,6 +2212,77 @@ def _solve_random_intercept_gls(
     }
 
 
+def stratum_block_observations(L_kd: np.ndarray, val_k: np.ndarray, block_id: np.ndarray):
+    """Active (stratum, donor) observations of a stratified fit, and their (stratum, block) ids."""
+    ik_obs, d_obs = np.nonzero(L_kd[val_k] > 0)
+    return ik_obs, d_obs, ik_obs * (int(np.max(block_id)) + 1) + block_id[d_obs].astype(np.int64)
+
+
+def within_block_design(X0: np.ndarray, X1: np.ndarray, block_id: np.ndarray, cluster_id: np.ndarray):
+    """Block-centred nuisance basis and contrast, within-block residual df (0 if the contrast is not estimable), and
+    which clusters (in sorted id order) carry any within-block contrast.
+
+    Normalizes columns by their pre-centering max magnitude so both arbitrary column units (1e-12..1e+12)
+    and float64 cancellation on large between-block covariates are handled accurately.
+    """
+    n, q = X1.shape
+    p0 = X0.shape[1]
+    _, blk = np.unique(block_id, return_inverse=True)
+    n_blk = int(np.max(blk)) + 1
+    cnt = np.bincount(blk, minlength=n_blk).astype(np.float64)
+    _, cl = np.unique(cluster_id, return_inverse=True)
+    n_cl = int(np.max(cl)) + 1
+
+    if p0 > 0:
+        X0_bc, _ = _block_center(X0, blk, n_blk, cnt)
+        c0_raw = np.max(np.abs(X0), axis=0)
+        c0_bc = np.max(np.abs(X0_bc), axis=0)
+        nz_x0 = (c0_raw > 0.0) & (c0_bc > float(max(X0.shape)) * np.finfo(np.float64).eps * c0_raw)
+        if np.any(nz_x0):
+            U0_n = X0_bc[:, nz_x0] / c0_bc[nz_x0][None, :]
+            U0_n = U0_n / np.maximum(np.linalg.norm(U0_n, axis=0, keepdims=True), 1e-300)
+            u0, s0, _ = np.linalg.svd(U0_n, full_matrices=False)
+            r0_blk = int(np.sum(s0 > 1e-8 * max(float(s0[0]) if len(s0) else 0.0, 1e-12)))
+            X0_blk = u0[:, :r0_blk] * np.sqrt(float(n)) if r0_blk > 0 else np.empty((n, 0), dtype=np.float64)
+        else:
+            u0 = np.empty((n, 0), dtype=np.float64)
+            r0_blk = 0
+            X0_blk = np.empty((n, 0), dtype=np.float64)
+    else:
+        u0 = np.empty((n, 0), dtype=np.float64)
+        r0_blk = 0
+        X0_blk = np.empty((n, 0), dtype=np.float64)
+
+    X1_bc, _ = _block_center(X1, blk, n_blk, cnt)
+    X1_orth = X1_bc - (u0[:, :r0_blk] @ (u0[:, :r0_blk].T @ X1_bc) if r0_blk > 0 else 0.0)
+    c1_raw = np.max(np.abs(X1), axis=0)
+    if np.any(c1_raw <= 0.0):
+        return X0_blk, X1_bc, 0, np.zeros(n_cl, dtype=bool)
+    U1_raw = X1 / c1_raw[None, :]
+    U1_orth = X1_orth / c1_raw[None, :]
+    tol = 1e-8 * max(float(np.linalg.norm(U1_raw)), 1e-300)
+    estimable = int(np.sum(np.linalg.svd(U1_orth, compute_uv=False) > tol)) == q
+    if not estimable:
+        return X0_blk, X1_bc, 0, np.zeros(n_cl, dtype=bool)
+    info_cl = np.sqrt(np.bincount(cl, weights=np.sum(U1_orth ** 2, axis=1), minlength=n_cl)) > tol
+    return X0_blk, X1_bc, max(n - n_blk - r0_blk - q, 0), info_cl
+
+
+def resolve_block_mode(
+    X0: np.ndarray, X1: np.ndarray, block_id: np.ndarray | None, cluster_id: np.ndarray | None = None,
+) -> str:
+    """Block handling for one set of active observations: "fixed_schur", "random_intercept", or "none".
+
+    With `cluster_id`, fixed blocks also need more informative clusters than within-block parameters, which is what the
+    cluster-robust variance of `fit_joint_stratum_global` requires.
+    """
+    if block_id is None or not 1 < len(np.unique(block_id)) < len(block_id):
+        return "none"
+    X0_blk, X1_bc, df_within, info_cl = within_block_design(X0, X1, block_id, block_id if cluster_id is None else cluster_id)
+    fixed = df_within >= 1 and (cluster_id is None or int(np.sum(info_cl)) > X0_blk.shape[1] + X1_bc.shape[1])
+    return "fixed_schur" if fixed else "random_intercept"
+
+
 def fit_isocline_atom(
     C_dg: np.ndarray,
     L_d: np.ndarray,
@@ -2151,6 +2306,7 @@ def fit_isocline_atom(
     cluster_id: np.ndarray | None = None,
     n_clusters: int | None = None,
     kappa_dg: np.ndarray | None = None,
+    cohort_block_mode: str | None = None,
 ):
     """Unified donor-level Full-p Heinze-Schemper Firth QLF + Block-Schur/Random-Intercept + Log-Expander Pairwise-Hodge + Continuous EB."""
     if kappa_dg is not None:
@@ -2201,41 +2357,22 @@ def fit_isocline_atom(
     block_mode = "none"
     bid_a = None
     B_act = 0
-    X_blk_full, X0_blk = None, None
+    X_blk_full, X0_blk, info_blk = None, None, None
     p_eff_resid = p
     if block_id is not None:
         _, bid_a = np.unique(block_id[active], return_inverse=True)
         bid_a = bid_a.astype(np.int32)
         B_act = int(np.max(bid_a)) + 1
-        if 1 < B_act < Da:
-            # Exact nested-block-rank: column-normalize full design BEFORE within-block demeaning so
-            # arbitrary column units (1e-12..1e+12) never corrupt the within-block rank test!
-            X1_bc = Xa[:, p0:].copy()
-            for bi in range(B_act):
-                mb = (bid_a == bi)
-                X1_bc[mb] -= X1_bc[mb].mean(axis=0, keepdims=True)
-            s_col = np.max(np.abs(Xa), axis=0)
-            s_col = np.where(s_col > 0.0, s_col, 1.0)
-            V_full = Xa / s_col[None, :]
-            v_nrm = np.linalg.norm(V_full, axis=0)
-            V_full = V_full / np.where(v_nrm > 0.0, v_nrm, 1.0)[None, :]
-            Y_bc = V_full.copy()
-            for bi in range(B_act):
-                mb = (bid_a == bi)
-                Y_bc[mb] -= Y_bc[mb].mean(axis=0, keepdims=True)
-            tol_nb = float(np.finfo(np.float64).eps) * float(max(Da, p)) * float(np.linalg.norm(V_full, ord=2))
-            u0, s0, _ = np.linalg.svd(Y_bc[:, :p0], full_matrices=False) if p0 > 0 else (np.empty((Da, 0)), np.empty(0), None)
-            r0_blk = int(np.sum(s0 > tol_nb))
-            r_all_blk = int(np.sum(np.linalg.svd(Y_bc, compute_uv=False) > tol_nb))
-            r1_orth = r_all_blk - r0_blk
-            X0_blk_cand = u0[:, :r0_blk] * np.sqrt(float(Da)) if r0_blk > 0 else np.empty((Da, 0), dtype=np.float64)
-            if r1_orth == q and (Da - B_act - r0_blk - q) >= 1:
-                X0_blk = X0_blk_cand
-                X_blk_full = np.hstack([X0_blk, X1_bc]) if r0_blk > 0 else X1_bc.copy()
-                block_mode = "fixed_schur"
-                p_eff_resid = B_act + X_blk_full.shape[1]
-            else:
-                block_mode = "random_intercept"
+        block_mode = resolve_block_mode(X0a, Xa[:, p0:], bid_a)
+        if cohort_block_mode == "random_intercept" and block_mode == "fixed_schur":
+            block_mode = "random_intercept"
+        if block_mode == "fixed_schur":
+            X0_blk, X1_bc, _, info_blk = within_block_design(X0a, Xa[:, p0:], bid_a, bid_a)
+            X_blk_full = np.hstack([X0_blk, X1_bc]) if X0_blk.shape[1] > 0 else X1_bc.copy()
+            p_eff_resid = B_act + X_blk_full.shape[1]
+    # In a fixed-block cohort a stratum with no within-block residual df has no test or dispersion trend of its
+    # own; its gauge still feeds the joint fit, which pools (stratum, block) residual df across strata.
+    untested = cohort_block_mode == "fixed_schur" and block_mode != "fixed_schur"
 
     off_full = None if offset_dg is None else np.asarray(offset_dg, dtype=np.float64)
     wt_full = None if weights_dg is None else np.asarray(weights_dg, dtype=np.float64)
@@ -2259,6 +2396,11 @@ def fit_isocline_atom(
     else:
         gamma_d = gamma_override.copy()
         v_donor = v_donor_override.copy() if v_donor_override is not None else np.zeros(D, dtype=np.float64)
+
+    if untested:
+        if warn_low_df:
+            warnings.warn("No within-block residual degrees of freedom for this contrast (returning pval=1.0).", UserWarning, stacklevel=3)
+        return {**_empty(gamma_d, v_donor), "log2fc": np.full(G, np.nan), "tau2_trend": np.full(G, np.nan)}
 
     tau2_trend = fit_smooth_dispersion_trend(
         C_dg, L_d, kappa_d, rho_d, psi_g, gamma_d, X,
@@ -2358,7 +2500,7 @@ def fit_isocline_atom(
             if _re_it == 0:
                 res_std_u = (Ca - mu_full) / np.sqrt(np.maximum(mu_full * (ka[:, None] + phia * mu_full), 1e-12))
                 re_df_ratio, block_icc, _, re_rho_g = _estimate_block_random_intercept_var_infl(
-                    res_std_u, w_full, Xa, Finv_full, bid_a, p0,
+                    res_std_u, w_full, Xa, Finv_full, bid_a, p0, rho_fit=re_rho_g,
                 )
 
     res_work = (Ca - mu_full) / np.maximum(mu_full, 1e-12)
@@ -2438,7 +2580,7 @@ def fit_isocline_atom(
                 Finv_full, s2_wh_gls, delta_D, conv_e = gls["Finv"], gls["s2_wh"], gls["delta_D"], gls["converged"]
                 res_std_u = (Ca - mu_full) / np.sqrt(np.maximum(mu_full * (ka[:, None] + phia * mu_full), 1e-12))
                 re_df_ratio, block_icc, _, re_rho_g = _estimate_block_random_intercept_var_infl(
-                    res_std_u, w_full, Xa, Finv_full, bid_a, p0,
+                    res_std_u, w_full, Xa, Finv_full, bid_a, p0, rho_fit=re_rho_g,
                 )
             else:
                 firth = _fit_qlf(La)
@@ -2584,36 +2726,27 @@ def fit_isocline_atom(
         res_out["v_gauge_c"] = v_gg
         v_pr_eff = v_pr.copy()
         if A_inf is not None:
-            use_blk_cl = (cluster_id is not None) and (block_mode in ("random_intercept", "fixed_schur"))
+            use_blk_cl = (cluster_id is not None) and (block_mode == "fixed_schur")
             cl_a = cluster_id[active] if (cluster_id is not None) else np.where(active)[0]
             Bc = int(n_clusters) if (n_clusters is not None) else D
             B_cl_sp = sp.csr_matrix((np.ones(Da, dtype=np.float64), (cl_a, np.arange(Da))), shape=(Bc, Da))
-            if q == 1 and use_blk_cl:
+            if use_re_gls and cluster_id is not None:
+                v_pe = _re_gls_cluster_vpe(Finv_full, Xa, w_full, bid_a, re_rho_g, cl_a, p0)
+            elif q == 1 and use_blk_cl:
                 Aj = A_inf[:, 0, :].T
                 inv_w = np.where(w_full > 1e-30, 1.0 / np.maximum(w_full, 1e-30), 0.0)
-                if use_re_gls:
-                    rho_vec = np.clip(re_rho_g, 0.0, 1.0 - 1e-10)[None, :]
-                    s_diag = B_cl_sp @ ((Aj * Aj) * inv_w)
-                    s_sum = B_cl_sp @ (Aj * np.sqrt(inv_w))
-                    v_cl_b = (1.0 - rho_vec) * s_diag + rho_vec * (s_sum * s_sum)
-                    p_x = X_active_des.shape[1]
+                v_cl_b = B_cl_sp @ ((Aj * Aj) * inv_w)
+                w_b_tot = B_cl_sp @ w_full
+                inv_wb = np.where(w_b_tot > 1e-12, 1.0 / np.maximum(w_b_tot, 1e-12), 0.0)
+                S_ab = B_cl_sp @ Aj
+                v_cl_b -= (S_ab * S_ab) * inv_wb
+                p_x = X_active_des.shape[1]
+                if p_x > 0:
                     Xt_b = np.empty((Bc, p_x, Ge), dtype=np.float64)
                     for pp in range(p_x):
-                        Xt_b[:, pp, :] = B_cl_sp @ (Aj * X_active_des[:, pp][:, None])
+                        xbar_b = (B_cl_sp @ (w_full * X_active_des[:, pp][:, None])) * inv_wb
+                        Xt_b[:, pp, :] = (B_cl_sp @ (Aj * X_active_des[:, pp][:, None])) - S_ab * xbar_b
                     v_cl_b -= np.maximum(np.einsum("bpg,gpq,bqg->bg", Xt_b, Finv_full, Xt_b), 0.0)
-                else:
-                    v_cl_b = B_cl_sp @ ((Aj * Aj) * inv_w)
-                    w_b_tot = B_cl_sp @ w_full
-                    inv_wb = np.where(w_b_tot > 1e-12, 1.0 / np.maximum(w_b_tot, 1e-12), 0.0)
-                    S_ab = B_cl_sp @ Aj
-                    v_cl_b -= (S_ab * S_ab) * inv_wb
-                    p_x = X_active_des.shape[1]
-                    if p_x > 0:
-                        Xt_b = np.empty((Bc, p_x, Ge), dtype=np.float64)
-                        for pp in range(p_x):
-                            xbar_b = (B_cl_sp @ (w_full * X_active_des[:, pp][:, None])) * inv_wb
-                            Xt_b[:, pp, :] = (B_cl_sp @ (Aj * X_active_des[:, pp][:, None])) - S_ab * xbar_b
-                        v_cl_b -= np.maximum(np.einsum("bpg,gpq,bqg->bg", Xt_b, Finv_full, Xt_b), 0.0)
                 v_pe = np.sum(np.maximum(v_cl_b, 0.0), axis=0)
             else:
                 omh_w = np.maximum(1.0 - h_full.T, 0.0) / np.maximum(w_full.T, 1e-30)
@@ -2630,6 +2763,7 @@ def fit_isocline_atom(
                 psi_obs = (A_inf[:, i, :] * u_t).T
                 infl_full[i][:, expr_idx] = B_cl_sp @ psi_obs
             res_out["infl_cl"] = infl_full
+            res_out["info_cl"] = np.bincount(cl_a, weights=None if info_blk is None else info_blk[bid_a], minlength=Bc) > 0
     return res_out
 
 
@@ -2670,27 +2804,16 @@ def fit_joint_stratum_global(
     Kv = len(val_k)
 
     # Collect all active (stratum, donor) entries in val_k
-    k_list, d_list = [], []
-    for ik, k in enumerate(val_k):
-        act_d = np.where(L_kd[k] > 0)[0]
-        if len(act_d) > 0:
-            k_list.append(np.full(len(act_d), ik, dtype=np.int64))
-            d_list.append(act_d.astype(np.int64))
-    if not k_list:
-        return None
-    ik_obs = np.concatenate(k_list)
-    k_obs = val_k[ik_obs]
-    d_obs = np.concatenate(d_list)
-    N_obs = len(d_obs)
-
-    # Block intercepts: (k, block_id) for within-block fixed-Schur designs; k (stratum) otherwise
     use_paired_blk = (block_id is not None) and (block_mode_stratum == "fixed_schur")
     if use_paired_blk:
-        b_vals = block_id[d_obs].astype(np.int64)
-        B_orig = int(np.max(block_id)) + 1
-        raw_blk = ik_obs * B_orig + b_vals
+        ik_obs, d_obs, raw_blk = stratum_block_observations(L_kd, val_k, block_id)
     else:
+        ik_obs, d_obs = np.nonzero(L_kd[val_k] > 0)
         raw_blk = ik_obs
+    N_obs = len(d_obs)
+    if N_obs == 0:
+        return None
+    k_obs = val_k[ik_obs]
     _, blk_obs = np.unique(raw_blk, return_inverse=True)
     blk_obs = blk_obs.astype(np.int32)
     B_act = int(np.max(blk_obs)) + 1
@@ -2702,46 +2825,26 @@ def fit_joint_stratum_global(
 
     # Extract within-block design columns (orthogonal to block intercepts)
     Xs_raw = X[d_obs]
-    X1_bc = Xs_raw[:, p0:].copy()
-    X0_bc = Xs_raw[:, :p0].copy()
-    B_cnt = np.maximum(np.bincount(blk_obs, minlength=B_act).astype(np.float64), 1.0)
-    if p0 > 0:
-        x0_bm = np.zeros((B_act, p0), dtype=np.float64)
-        np.add.at(x0_bm, blk_obs, X0_bc)
-        X0_bc -= (x0_bm / B_cnt[:, None])[blk_obs]
-        c0_raw = np.max(np.abs(Xs_raw[:, :p0]), axis=0)
-        c0_bc = np.max(np.abs(X0_bc), axis=0)
-        nz_x0 = (c0_raw > 0.0) & (c0_bc > float(max(Xs_raw[:, :p0].shape)) * np.finfo(np.float64).eps * c0_raw)
-        if np.any(nz_x0):
-            U0_n = X0_bc[:, nz_x0] / c0_bc[nz_x0][None, :]
-            U0_n = U0_n / np.maximum(np.linalg.norm(U0_n, axis=0, keepdims=True), 1e-300)
-            u0, s0, _ = np.linalg.svd(U0_n, full_matrices=False)
-            r0_blk = int(np.sum(s0 > 1e-8 * max(float(s0[0]) if len(s0) else 0.0, 1e-12)))
-            X0_blk = u0[:, :r0_blk] * np.sqrt(float(N_obs)) if r0_blk > 0 else np.empty((N_obs, 0), dtype=np.float64)
-        else:
-            u0 = np.empty((N_obs, 0), dtype=np.float64)
-            r0_blk = 0
-            X0_blk = np.empty((N_obs, 0), dtype=np.float64)
-    else:
-        r0_blk = 0
-        X0_blk = np.empty((N_obs, 0), dtype=np.float64)
-    x1_bm = np.zeros((B_act, q), dtype=np.float64)
-    np.add.at(x1_bm, blk_obs, X1_bc)
-    X1_bc -= (x1_bm / B_cnt[:, None])[blk_obs]
-    X1_orth = X1_bc - (u0[:, :r0_blk] @ (u0[:, :r0_blk].T @ X1_bc) if r0_blk > 0 else 0.0)
-    cmax_x1 = np.max(np.abs(X1_bc), axis=0)
-    if np.any(cmax_x1 <= 0.0):
-        return None
-    U1_orth = X1_orth / cmax_x1[None, :]
-    u1_o, s1_orth, _ = np.linalg.svd(U1_orth, full_matrices=False)
-    if int(np.sum(s1_orth > 1e-8 * max(float(np.linalg.norm(X1_bc / cmax_x1[None, :])), 1e-300))) < q:
+    X0_blk, X1_bc, df_within, info_cl = within_block_design(Xs_raw[:, :p0], Xs_raw[:, p0:], blk_obs, cl_obs)
+    r0_blk = X0_blk.shape[1]
+    if df_within < 1:
         return None
     if q >= 2:
         # GL(q)-invariant orthonormal tested basis (no scalar log2fc/TREAT for q >= 2)
+        X1_orth = X1_bc - (X0_blk @ (X0_blk.T @ X1_bc) / float(N_obs) if r0_blk > 0 else 0.0)
+        cmax_x1 = np.max(np.abs(X1_bc), axis=0)
+        if np.any(cmax_x1 <= 0.0):
+            return None
+        u1_o, _, _ = np.linalg.svd(X1_orth / cmax_x1[None, :], full_matrices=False)
         X1_bc = u1_o[:, :q] * np.sqrt(float(N_obs))
     X_blk_full = np.hstack([X0_blk, X1_bc]) if r0_blk > 0 else X1_bc.copy()
     p_blk = X_blk_full.shape[1]
-    if (N_obs - B_act - p_blk) < 1 or B_cl <= p_blk:
+    # A patient with no within-block contrast (e.g. an unpaired sample) has zero influence on a fixed-block fit, so it
+    # adds no cluster df and no residual to the kurtosis estimate.
+    if not use_paired_blk:
+        info_cl = np.ones(B_cl, dtype=bool)
+    B_info = int(np.sum(info_cl))
+    if B_info <= p_blk:
         return None
 
     # Effective cluster-level parameter count & projector for finite-cluster sandwich correction & df.
@@ -2789,7 +2892,7 @@ def fit_joint_stratum_global(
                 p_cl = 1
         else:
             p_cl = min(p, B_cl - 1)
-    df_cl = max(float(B_cl - p_cl), 1.0)
+    df_cl = max(float(B_info - p_cl), 1.0)
 
     L_s = np.maximum(L_kd[k_obs, d_obs] * np.exp(gamma_k[ik_obs, d_obs]), 1e-12)
     k_s = np.maximum(st_all["kappa"][k_obs, d_obs], 1e-12)
@@ -2831,7 +2934,7 @@ def fit_joint_stratum_global(
 
     # Cluster-level design projector for exact Bell-McCaffrey (2002) Satterthwaite df & unit-variance kurtosis
     if use_paired_blk:
-        X_cl_k4 = np.ones((B_cl, 1), dtype=np.float64)
+        X_cl_k4 = info_cl[:, None].astype(np.float64)
         Q_cl_bm, _ = np.linalg.qr(X_cl_k4, mode="reduced")
     elif block_id is None and Q_cl_bm_unblk is not None:
         Q_cl_bm = Q_cl_bm_unblk
@@ -2848,6 +2951,36 @@ def fit_joint_stratum_global(
     blk_g = max(256, min(2048, 12_000_000 // max(N_obs, 1)))
     has_pg_kap = (st_all.get("kappa_kg") is not None) and (st_all.get("depth_ratio_kd") is not None)
     k_s_fit = np.ones_like(k_s) if has_pg_kap else k_s
+    no_trend = np.isnan(tau2_k).any(axis=1)
+    if np.any(no_trend):
+        # Strata without within-block residual df take the within-block dispersion trend pooled over the joint design.
+        # Without block intercepts their trend would absorb the between-patient variance.
+        m = np.bincount(blk_obs)[blk_obs] > 1
+        k_m, d_m, L_m, k_sm, rho_m = k_obs[m], d_obs[m], L_s[m], k_s_fit[m], rho_s[m]
+        med_L_m = float(np.median(L_m))
+        disp_design = _dispersion_design(Xs_raw[m], blk_obs[m])
+        tau2_mom, log_mean = np.empty(Ge, dtype=np.float64), np.empty(Ge, dtype=np.float64)
+        expr_m = np.zeros(Ge, dtype=bool)
+        for s in range(0, Ge, blk_g):
+            e = min(Ge, s + blk_g)
+            g_idx = expr_idx[s:e]
+            Cm = C_kdg[k_m[:, None], d_m[:, None], g_idx]
+            offs_m = 0.0 if offset_dg is None else offset_dg[np.ix_(d_m, g_idx)]
+            if has_pg_kap:
+                kap_m = np.maximum(
+                    1.0 + st_all["depth_ratio_kd"][k_m, d_m][:, None] * (st_all["kappa_kg"][k_m[:, None], g_idx] - 1.0),
+                    1.0,
+                )
+                Cm = Cm / kap_m
+                offs_m = offs_m - np.log(kap_m)
+            expr_m[s:e] = Cm.sum(axis=0) > 0
+            tau2_mom[s:e], nu = _dispersion_moments(
+                Cm, L_m, k_sm, rho_m[:, None] * psi_kg[k_m[:, None], g_idx],
+                offs_m, disp_design,
+            )
+            log_mean[s:e] = np.log1p(np.mean(Cm / L_m[:, None], axis=0) * med_L_m)
+        tau2_k = tau2_k.copy()
+        tau2_k[np.ix_(no_trend, expr_idx)] = _smooth_dispersion_moments(tau2_mom, nu, expr_m, log_mean[expr_m])
     for s in range(0, Ge, blk_g):
         e = min(Ge, s + blk_g)
         gc = e - s
@@ -3013,9 +3146,10 @@ def fit_joint_stratum_global(
         conv_all[s:e] = pf["converged"]
 
     # Compute cluster-level donor kurtosis on unit-variance, contrast-order-invariant cluster residuals r_cl_store
-    if B_cl - X_cl_k4.shape[1] >= 2:
+    if B_info - X_cl_k4.shape[1] >= 2:
         kappa4_clus, _ = signal_free_kurtosis_and_geff(
-            r_cl_store, np.ones_like(r_cl_store), X_cl_k4, mean_mu_eff=mean_mu_all,
+            r_cl_store if B_info == B_cl else r_cl_store[info_cl],
+            np.ones((B_info, Ge)), X_cl_k4[info_cl], mean_mu_eff=mean_mu_all,
         )
     else:
         kappa4_clus = max(float(kappa4_prior), 0.0)

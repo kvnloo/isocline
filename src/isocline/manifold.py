@@ -662,32 +662,47 @@ def combine_weighted_simes(p_mg: np.ndarray, weights: np.ndarray | None = None) 
     return np.clip(np.min(p_srt / np.maximum(w_cum, 1e-12), axis=0), 0.0, 1.0)
 
 
-def _diffuse_stratum_fields(
+def diffuse_stratum_fields(
     stratum_vals: np.ndarray,
     valid_strata: np.ndarray | None,
     K_coarse: np.ndarray | None = None,
     n_smooth: int = 2,
 ) -> np.ndarray:
-    """NaN-safe Laplace-Beltrami stratum-graph diffusion over supported strata.
+    """Diffuse per-stratum values over the coarse graph, using only valid finite entries as sources.
 
-    Zeroes out unsupported or non-finite source entries before matrix multiplication so IEEE-754
-    `NaN * 0` never contaminates valid strata, then restores unsupported destination strata to `NaN`.
+    Groups genes by their finite-source pattern so a missing estimate in one stratum never averages
+    0.0 into connected neighbors, keeps unreached and unsupported destination strata as NaN, and
+    preserves genuine 0.0 averages.
     """
     vals = np.asarray(stratum_vals, dtype=np.float64)
     K = vals.shape[0]
     valid_b = np.ones(K, dtype=bool) if valid_strata is None else np.asarray(valid_strata, dtype=bool)
-    fin_src = valid_b[:, None] & np.isfinite(vals)
-    v = np.where(fin_src, vals, 0.0)
-    if K_coarse is not None and n_smooth > 0:
-        Kc_v = K_coarse * valid_b[None, :].astype(np.float64)
+    src = valid_b[:, None] & np.isfinite(vals)
+    if K_coarse is None or n_smooth <= 0:
+        return np.where(src, vals, np.nan)
+    out = np.full(vals.shape, np.nan, dtype=np.float64)
+    patterns, which = np.unique(src, axis=1, return_inverse=True)
+    for j in range(patterns.shape[1]):
+        src_j = patterns[:, j]
+        if not np.any(src_j):
+            continue
+        Kc_v = K_coarse * src_j.astype(np.float64)[None, :]
         dc = Kc_v.sum(axis=1)
         inv_dc = np.where(dc > 1e-12, 1.0 / np.maximum(dc, 1e-12), 0.0)
         Pc = inv_dc[:, None] * Kc_v
+        cols = which.ravel() == j  # NumPy 2.0.0 returns a 2-D inverse when axis is given
+        v = np.where(src_j[:, None], vals[:, cols], 0.0)
+        reached = src_j.copy()
         for _ in range(n_smooth):
             v = Pc @ v
+            reached = (Pc @ reached.astype(np.float64)) > 1e-12
+        out[:, cols] = np.where(reached[:, None], v, np.nan)
     if not np.all(valid_b):
-        v[~valid_b] = np.nan
-    return v
+        out[~valid_b] = np.nan
+    return out
+
+
+_diffuse_stratum_fields = diffuse_stratum_fields
 
 
 def interpolate_cell_isoclines(
@@ -701,7 +716,7 @@ def interpolate_cell_isoclines(
 
     Cells with negative strata codes (e.g. filtered all-zero cells with code -1) map to `NaN`.
     """
-    v = _diffuse_stratum_fields(stratum_vals, valid_strata, K_coarse=K_coarse, n_smooth=n_smooth)
+    v = diffuse_stratum_fields(stratum_vals, valid_strata, K_coarse=K_coarse, n_smooth=n_smooth)
     K = v.shape[0]
     st = np.asarray(strata, dtype=np.int64)
     out = np.full((len(st), v.shape[1]), np.nan, dtype=np.float64)
