@@ -3377,6 +3377,8 @@ def test_v060_pairwise_simd_bitwise_parity():
     from pathlib import Path
     import isocline
 
+    if os.name == "nt":
+        pytest.skip("Pairwise x86 SIMD dispatch test targets POSIX GCC/Clang builds; MSVC uses the scalar kernel")
     cxx = os.environ.get("CXX") or shutil.which("g++")
     if cxx is None:
         pytest.skip("g++ not available for SIMD width parity compilation check")

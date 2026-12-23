@@ -2,6 +2,12 @@
 
 All notable changes to Isocline (`isocline`).
 
+## [0.6.1] - 2026-12-23
+
+### Fixed
+- Replace GNU-only `__restrict__` qualifiers in `src/isocline/_core_cpp.cpp` with a portable `ISOCLINE_RESTRICT` macro (`__restrict` on MSVC, `__restrict__` on GCC/Clang) so Windows (`win_amd64`) wheels compile cleanly on MSVC C++17 (unblocking PyPI wheel publishing with zero mathematical or Linux/macOS binary change vs v0.6.0).
+- Add Windows (`windows-latest`) and macOS (`macos-15`) C++ compile + test jobs to `.github/workflows/ci.yml` so cross-platform wheel builds are gated before tagging.
+
 ## [0.6.0] - 2026-12-22
 
 Unified release directly over live `0.3.3` (`5e9b626f`) combining arm-blind cellular state geometry, exact unequal-depth Poisson noise modeling, runtime-dispatched AVX2/AVX-512 C++ kernels, exact multi-row contrast estimability, random-intercept identifiability guards, and translation-equivariant asymmetric effect-size shrinkage.

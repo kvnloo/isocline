@@ -24,6 +24,14 @@
 #include <omp.h>
 #endif
 
+#if defined(_MSC_VER)
+#define ISOCLINE_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define ISOCLINE_RESTRICT __restrict__
+#else
+#define ISOCLINE_RESTRICT
+#endif
+
 namespace {
 
 inline double norm_cdf(double x) {
@@ -605,14 +613,14 @@ static int64_t pairwise_em_packet4(
     const double* inv_vt, const double* sphi, const double* dm_sphi,
     const double* pi_pos_cb, const double* pi_neg_cb,
     const PairState& in,
-    const double* __restrict__ py1, const double* __restrict__ py2,
-    const double* __restrict__ pph1, const double* __restrict__ pph2,
-    const double* __restrict__ py1_r1, const double* __restrict__ py2_r2,
-    const double* __restrict__ pC0, const double* __restrict__ pph_sum,
-    const double* __restrict__ py1_ph2, const double* __restrict__ py2_ph1,
-    const double* __restrict__ py1_ly1, const double* __restrict__ py2_ly2,
-    const double* __restrict__ pinv_yr1, const double* __restrict__ pinv_yr2,
-    const double* __restrict__ podiff,
+    const double* ISOCLINE_RESTRICT py1, const double* ISOCLINE_RESTRICT py2,
+    const double* ISOCLINE_RESTRICT pph1, const double* ISOCLINE_RESTRICT pph2,
+    const double* ISOCLINE_RESTRICT py1_r1, const double* ISOCLINE_RESTRICT py2_r2,
+    const double* ISOCLINE_RESTRICT pC0, const double* ISOCLINE_RESTRICT pph_sum,
+    const double* ISOCLINE_RESTRICT py1_ph2, const double* ISOCLINE_RESTRICT py2_ph1,
+    const double* ISOCLINE_RESTRICT py1_ly1, const double* ISOCLINE_RESTRICT py2_ly2,
+    const double* ISOCLINE_RESTRICT pinv_yr1, const double* ISOCLINE_RESTRICT pinv_yr2,
+    const double* ISOCLINE_RESTRICT podiff,
     double& sum_r0, double* sum_pos, double* sum_neg, double& curv, double& grad
 ) {
     ISOCLINE_DEFINE_PAIRWISE_PACKET_BODY(
@@ -642,14 +650,14 @@ static int64_t pairwise_em_packet8(
     const double* inv_vt, const double* sphi, const double* dm_sphi,
     const double* pi_pos_cb, const double* pi_neg_cb,
     const PairState& in,
-    const double* __restrict__ py1, const double* __restrict__ py2,
-    const double* __restrict__ pph1, const double* __restrict__ pph2,
-    const double* __restrict__ py1_r1, const double* __restrict__ py2_r2,
-    const double* __restrict__ pC0, const double* __restrict__ pph_sum,
-    const double* __restrict__ py1_ph2, const double* __restrict__ py2_ph1,
-    const double* __restrict__ py1_ly1, const double* __restrict__ py2_ly2,
-    const double* __restrict__ pinv_yr1, const double* __restrict__ pinv_yr2,
-    const double* __restrict__ podiff,
+    const double* ISOCLINE_RESTRICT py1, const double* ISOCLINE_RESTRICT py2,
+    const double* ISOCLINE_RESTRICT pph1, const double* ISOCLINE_RESTRICT pph2,
+    const double* ISOCLINE_RESTRICT py1_r1, const double* ISOCLINE_RESTRICT py2_r2,
+    const double* ISOCLINE_RESTRICT pC0, const double* ISOCLINE_RESTRICT pph_sum,
+    const double* ISOCLINE_RESTRICT py1_ph2, const double* ISOCLINE_RESTRICT py2_ph1,
+    const double* ISOCLINE_RESTRICT py1_ly1, const double* ISOCLINE_RESTRICT py2_ly2,
+    const double* ISOCLINE_RESTRICT pinv_yr1, const double* ISOCLINE_RESTRICT pinv_yr2,
+    const double* ISOCLINE_RESTRICT podiff,
     double& sum_r0, double* sum_pos, double* sum_neg, double& curv, double& grad
 ) {
     ISOCLINE_DEFINE_PAIRWISE_PACKET_BODY(
@@ -748,21 +756,21 @@ inline void pairwise_em_newton_step_fast(
     const double log_p_base = std::log(std::max(p_base, 1e-300));
     const double log_q_base = std::log(std::max(q_base, 1e-300));
 
-    const double* __restrict__ py1 = pg.y1.data();
-    const double* __restrict__ py2 = pg.y2.data();
-    const double* __restrict__ pph1 = pg.ph1.data();
-    const double* __restrict__ pph2 = pg.ph2.data();
-    const double* __restrict__ py1_r1 = pg.y1_r1.data();
-    const double* __restrict__ py2_r2 = pg.y2_r2.data();
-    const double* __restrict__ pC0 = pg.C0.data();
-    const double* __restrict__ pph_sum = pg.ph_sum.data();
-    const double* __restrict__ py1_ph2 = pg.y1_ph2.data();
-    const double* __restrict__ py2_ph1 = pg.y2_ph1.data();
-    const double* __restrict__ py1_ly1 = pg.y1_ly1.data();
-    const double* __restrict__ py2_ly2 = pg.y2_ly2.data();
-    const double* __restrict__ pinv_yr1 = pg.inv_yr1.data();
-    const double* __restrict__ pinv_yr2 = pg.inv_yr2.data();
-    const double* __restrict__ podiff = has_off ? pg.odiff.data() : nullptr;
+    const double* ISOCLINE_RESTRICT py1 = pg.y1.data();
+    const double* ISOCLINE_RESTRICT py2 = pg.y2.data();
+    const double* ISOCLINE_RESTRICT pph1 = pg.ph1.data();
+    const double* ISOCLINE_RESTRICT pph2 = pg.ph2.data();
+    const double* ISOCLINE_RESTRICT py1_r1 = pg.y1_r1.data();
+    const double* ISOCLINE_RESTRICT py2_r2 = pg.y2_r2.data();
+    const double* ISOCLINE_RESTRICT pC0 = pg.C0.data();
+    const double* ISOCLINE_RESTRICT pph_sum = pg.ph_sum.data();
+    const double* ISOCLINE_RESTRICT py1_ph2 = pg.y1_ph2.data();
+    const double* ISOCLINE_RESTRICT py2_ph1 = pg.y2_ph1.data();
+    const double* ISOCLINE_RESTRICT py1_ly1 = pg.y1_ly1.data();
+    const double* ISOCLINE_RESTRICT py2_ly2 = pg.y2_ly2.data();
+    const double* ISOCLINE_RESTRICT pinv_yr1 = pg.inv_yr1.data();
+    const double* ISOCLINE_RESTRICT pinv_yr2 = pg.inv_yr2.data();
+    const double* ISOCLINE_RESTRICT podiff = has_off ? pg.odiff.data() : nullptr;
 
     double sum_r0 = 0.0, grad = 0.0, curv = 0.0;
     double sum_pos[8] = {0}, sum_neg[8] = {0};
@@ -2361,7 +2369,7 @@ static inline uint64_t double_to_radix_key(double val) {
 
 static inline void radix_argsort_f64_impl(
     int64_t n,
-    const double* __restrict__ v,
+    const double* ISOCLINE_RESTRICT v,
     std::vector<int64_t>& ord,
     RadixScratch& sc
 ) {
@@ -2384,8 +2392,8 @@ static inline void radix_argsort_f64_impl(
 
     sc.ka.resize((size_t)n);
     sc.ia.resize((size_t)n);
-    uint64_t* __restrict__ ka = sc.ka.data();
-    int64_t* __restrict__ ia = sc.ia.data();
+    uint64_t* ISOCLINE_RESTRICT ka = sc.ka.data();
+    int64_t* ISOCLINE_RESTRICT ia = sc.ia.data();
 
     bool has_nan = false;
     for (int64_t i = 0; i < n; ++i) {
