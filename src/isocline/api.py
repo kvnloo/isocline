@@ -20,6 +20,8 @@ from .math_core import (
     compute_strata_sufficient_stats,
     fit_isocline_atom,
     fit_joint_stratum_global,
+    resolve_block_mode,
+    stratum_block_observations,
     smyth_phipson_eb,
     asymmetric_ash_shrink,
 )
@@ -32,7 +34,7 @@ from .manifold import (
     build_pure_graph_manifold,
     classify_identifiable_strata,
     combine_weighted_simes,
-    _diffuse_stratum_fields,
+    diffuse_stratum_fields,
     interpolate_cell_isoclines,
 )
 
@@ -90,7 +92,7 @@ class IsoclineResult:
         sub = src.loc[:, genes].values
 
         if compact:
-            v = _diffuse_stratum_fields(sub, self._valid_strata, K_coarse=self._K_coarse, n_smooth=smooth_steps)
+            v = diffuse_stratum_fields(sub, self._valid_strata, K_coarse=self._K_coarse, n_smooth=smooth_steps)
             return pd.DataFrame(v, index=src.index, columns=genes), self._strata.copy()
 
         N_c = len(self._strata)
@@ -765,6 +767,11 @@ def de(
     shifts or disjoint condition-specific states). The secondary ``pval_global`` column reports a
     calibrated donor-clustered equal-weight cross-state summary (reducing identically to ``pval``
     when ``K = 1`` or for multi-coefficient contrasts ``q >= 2``), while primary inference uses ``pval`` and ``padj``.
+
+    When ``block`` is given, the cohort block mode (``fixed_schur`` vs ``random_intercept``) is resolved once
+    across all active ``(stratum, block)`` observations and enforced consistently across per-stratum and joint
+    fits. In a fixed-block cohort, strata without within-block residual degrees of freedom stay marginally
+    untested (``stratum_pval = 1.0``, ``stratum_log2fc = NaN``) while still pooling df in the joint global fit.
     """
     t0 = time.perf_counter()
     b = resolve_backend(backend)
@@ -1025,6 +1032,7 @@ def de(
         Vg_sm0 = np.zeros(G, dtype=np.float64)
         Vg_sm1 = np.zeros((R_s, G), dtype=np.float64)
         Vg_sm2 = np.zeros((R_s, R_s, G), dtype=np.float64)
+        info_sm = np.zeros(B_cl, dtype=bool)
 
     # Step 2: Per-stratum native-count fits
     stratum_lfc = np.full((K, G), np.nan, dtype=np.float64)
@@ -1040,8 +1048,14 @@ def de(
     tau2_k = np.full((Kv, G), 0.05, dtype=np.float64)
     k4_list, geff_list = [], []
     block_mode_stratum = "none"
+    if block_id is not None and Kv > 0:
+        _, d_obs, blk_obs = stratum_block_observations(L_kd, val_k, cl_id)
+        block_mode_stratum = resolve_block_mode(
+            X0[d_obs], X1[d_obs], blk_obs, cl_id[d_obs] if Kv >= 2 else None,
+        )
     p_rmg = np.ones((max(Kv, 1), G), dtype=np.float64)
     lfc_rmg = np.zeros((max(Kv, 1), G), dtype=np.float64)
+    ran_k = np.zeros(max(Kv, 1), dtype=bool)
     am_single = None
 
     for i_m, k in enumerate(val_k):
@@ -1059,8 +1073,10 @@ def de(
             return_influence=need_smooth_inf,
             cluster_id=cl_id,
             n_clusters=B_cl,
+            cohort_block_mode=block_mode_stratum if Kv >= 2 else None,
         )
         tested_any |= am["tested"]
+        ran_k[i_m] = np.any(am["tested"])
         p_rmg[i_m] = am["pval"]
         lfc_rmg[i_m] = np.nan_to_num(am["log2fc"], nan=0.0)
         stratum_lfc[k] = am["log2fc"]
@@ -1074,14 +1090,13 @@ def de(
         v_donor_k[i_m] = am["v_donor"]
         if "tau2_trend" in am:
             tau2_k[i_m] = am["tau2_trend"]
-        if np.any(am["tested"]):
+        if ran_k[i_m]:
             k4_list.append(float(am["kappa4_donor"]))
             geff_list.append(float(am["geff_ratio"]))
-            if block_mode_stratum == "none":
-                block_mode_stratum = am["block_mode"]
         if Kv == 1:
             am_single = am
         if need_smooth_inf and "infl_cl" in am:
+            info_sm |= am["info_cl"]
             tm = am["tested"] & np.isfinite(am["v_prior_c"]) & (am["v_prior_c"] > 1e-20)
             v_tot_k = np.maximum(am["v_prior_c"] + am["v_gauge_c"], 1e-12)
             wk = float(pi_sm[i_m]) * np.where(tm, 1.0 / v_tot_k, 0.0)
@@ -1158,8 +1173,10 @@ def de(
     if need_smooth_inf and sm_blocks:
         ok_g = W_sm_g > 1e-12
         if np.any(ok_g):
-            p_cl_sm = min(p - (1 if block_mode_stratum == "fixed_schur" else 0), B_cl - 1)
-            df_cl_sm = max(float(B_cl - p_cl_sm), 1.0)
+            fixed_blk = block_mode_stratum == "fixed_schur"
+            B_sm_cl = int(np.sum(info_sm)) if fixed_blk else B_cl
+            p_cl_sm = min(p - (1 if fixed_blk else 0), max(B_sm_cl - 1, 0))
+            df_cl_sm = max(float(B_sm_cl - p_cl_sm), 1.0)
             k4_med = float(np.median(k4_list)) if k4_list else 0.0
             df_base_sm = max(df_cl_sm / (1.0 + 0.5 * k4_med), 0.5)
 
@@ -1235,8 +1252,9 @@ def de(
     p_rare = np.ones(G, dtype=np.float64)
     has_rare = False
     peak_lfc = res_glob["log2fc"].copy()
-    if Kv > 1:
+    if Kv > 1 and np.any(ran_k):
         has_rare = True
+        p_rmg, lfc_rmg = p_rmg[ran_k], lfc_rmg[ran_k]
         p_rare = combine_weighted_simes(p_rmg, weights=None)
         best_r = np.argmin(p_rmg, axis=0)
         best_r_p = p_rmg[best_r, np.arange(G)]

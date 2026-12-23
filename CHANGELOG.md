@@ -2,6 +2,13 @@
 
 All notable changes to Isocline (`isocline`).
 
+## [Unreleased]
+
+### Fixed
+- **Within-block stratified residual df & cohort block mode (`block=`):** Resolved cohort `block_mode` once across all active `(stratum, block)` observations (stratum-order invariant, requiring `B_info > p_blk` informative clusters before `fixed_schur`) and enforced it symmetrically in per-stratum fits so sparse or single-pair strata stay marginally untested (`pval = 1.0`, `log2fc = NaN`, excluded from rare Simes) while still pooling residual df and a within-block dispersion trend in `fit_joint_stratum_global`.
+- **Informative-cluster df & exact GLS residual df (`block=`):** Excluded unpaired clusters with zero within-block contrast from cluster-robust sandwich df, kurtosis, and Step 4 smooth-test df; computed exact GLS within-block residual df `(D - B) - tr(W H)` (`rho_fit`) on random-intercept re-estimation passes and exact Fuller-Battese whitened cluster `v_pe` across all `q >= 1` while preserving the `df_within_raw < 1` guard and Welch-Satterthwaite effective df.
+- **Per-gene finite masking in `cell_isoclines()`:** Masked non-finite entries per gene and tracked diffusion reachability (`reached`) so untested or disconnected strata stay `NaN` rather than averaging `0.0` into neighbors, while preserving `strata == -1` blank-cell and unsupported-stratum `NaN` masking.
+
 ## [0.6.1] - 2026-12-23
 
 ### Fixed
