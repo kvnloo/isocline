@@ -24,12 +24,22 @@
 #include <omp.h>
 #endif
 
+#ifndef ISOCLINE_RESTRICT
 #if defined(_MSC_VER)
 #define ISOCLINE_RESTRICT __restrict
 #elif defined(__GNUC__) || defined(__clang__)
 #define ISOCLINE_RESTRICT __restrict__
 #else
 #define ISOCLINE_RESTRICT
+#endif
+#endif
+
+#ifndef ISOCLINE_API
+#ifdef _WIN32
+#define ISOCLINE_API __declspec(dllexport)
+#else
+#define ISOCLINE_API
+#endif
 #endif
 
 namespace {
@@ -1025,7 +1035,9 @@ void accumulate_psi_chunk_impl(
     const int32_t* donor, const int32_t* stratum, const double* ell_chunk,
     const double* C_in, const double* L_in, const double* S2_in, const int64_t* cnt_in,
     double* num_psi_out, // (K, G) — adds sum_{c in (k,d)} (Y_cg^2 - 2 * lam_kdg * Y_cg * ell_c)
-    int64_t* occ_out     // optional (K, G) — counts positive entries in valid multi-cell (k, d)
+    int64_t* occ_out,    // optional (K, G) — counts positive entries in valid multi-cell (k, d)
+    double* sum_y2_out,  // optional (K*D, G) — fused per-(k,d,g) sum(Y_cg^2) for companion dispersion test
+    double* sum_ye_out   // optional (K*D, G) — fused per-(k,d,g) sum(Y_cg * ell_c)
 ) {
     // Accumulate exact Q - 2*lam*CYe directly into (K, G) WITHOUT ever allocating (K, D, G) Q or CYe!
     int64_t KD = (int64_t)K * (int64_t)D;
@@ -1084,11 +1096,15 @@ void accumulate_psi_chunk_impl(
                         }
                     }
                 }
+                double* y2_kd = sum_y2_out ? (sum_y2_out + (size_t)b * (size_t)G) : nullptr;
+                double* ye_kd = sum_ye_out ? (sum_ye_out + (size_t)b * (size_t)G) : nullptr;
                 for (int64_t g = 0; g < G; ++g) {
                     double qv = q_buf[(size_t)g];
                     double cyv = cye_buf[(size_t)g];
                     if (qv != 0.0 || cyv != 0.0) {
                         npsi_k[g] += qv - 2.0 * (c_ptr[g] * inv_L) * cyv;
+                        if (y2_kd) y2_kd[g] += qv;
+                        if (ye_kd) ye_kd[g] += cyv;
                     }
                 }
             }
@@ -1098,11 +1114,7 @@ void accumulate_psi_chunk_impl(
 
 } // namespace
 
-#ifdef _WIN32
-#define ISOCLINE_API __declspec(dllexport)
-#else
-#define ISOCLINE_API
-#endif
+
 
 // =========================================================================
 // Zero-copy float32/float64 CSR donor moments + scaled matvec + 64-block deterministic transpose
@@ -2283,11 +2295,12 @@ ISOCLINE_API void accumulate_psi_chunk_c(
     const void* data, const void* indices, const int64_t* indptr,
     const int32_t* donor, const int32_t* stratum, const double* ell_chunk,
     const double* C_in, const double* L_in, const double* S2_in, const int64_t* cnt_in,
-    double* num_psi_out, int64_t* occ_out
+    double* num_psi_out, int64_t* occ_out,
+    double* sum_y2_out, double* sum_ye_out
 ) {
     #define DISPATCH_PSI(TD, TI) accumulate_psi_chunk_impl<TD, TI>( \
         n_chunk, K, D, G, (const TD*)data, (const TI*)indices, indptr, donor, stratum, ell_chunk, \
-        C_in, L_in, S2_in, cnt_in, num_psi_out, occ_out)
+        C_in, L_in, S2_in, cnt_in, num_psi_out, occ_out, sum_y2_out, sum_ye_out)
     if (dtype_idx == 0) {
         if (dtype_data == 0) DISPATCH_PSI(double, int32_t);
         else if (dtype_data == 1) DISPATCH_PSI(float, int32_t);
@@ -3107,4 +3120,258 @@ ISOCLINE_API void radix_argsort_f64_c(
     if (n > 0) std::memcpy(ord_out, ord.data(), (size_t)n * sizeof(int64_t));
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Deterministic OpenMP pairwise 1D + orthogonal Bartlett EB-QDA voting kernel
+// Strictly cell-parallel (zero cross-cell reductions -> 100% bit-exact 1t/4t/8t parity)
+// ---------------------------------------------------------------------------
+ISOCLINE_API void pair1d_eb_qda_vote_c(
+    int64_t N, int K, int64_t n_pairs, int d_perp,
+    const double* P_all,      // (N, n_pairs) C-contiguous
+    const double* S2_par,     // (N, n_pairs) C-contiguous (or nullptr when !use_shot)
+    const double* S2_uk_tot,  // (N,) (or nullptr when !use_shot)
+    const double* D2_sub,     // (N, K) C-contiguous
+    const int32_t* pair_a,    // (n_pairs,)
+    const int32_t* pair_b,    // (n_pairs,)
+    const double* mu_a,       // (n_pairs,)
+    const double* mu_b,       // (n_pairs,)
+    const double* va_eff,     // (n_pairs,)
+    const double* vb_eff,     // (n_pairs,)
+    const double* voa_eff,    // (n_pairs,)
+    const double* vob_eff,    // (n_pairs,)
+    const int8_t* active_k,   // (K,) 1 if active else 0
+    int64_t* s_out            // (N,)
+) {
+    const double eps_v = 1e-6;
+    const double inv_dp = (d_perp > 0) ? (1.0 / (double)d_perp) : 0.0;
+    const double dp_d = (double)d_perp;
+    #pragma omp parallel
+    {
+        std::vector<double> wins((size_t)K, 0.0);
+        #pragma omp for schedule(static)
+        for (int64_t i = 0; i < N; ++i) {
+            std::fill(wins.begin(), wins.end(), 0.0);
+            const double* p_row = P_all + (size_t)i * (size_t)n_pairs;
+            const double* s2p_row = S2_par ? (S2_par + (size_t)i * (size_t)n_pairs) : nullptr;
+            const double s2_tot = S2_uk_tot ? S2_uk_tot[i] : 0.0;
+            const double* d2_row = D2_sub + (size_t)i * (size_t)K;
+
+            for (int64_t q = 0; q < n_pairs; ++q) {
+                const int a = pair_a[q];
+                const int b = pair_b[q];
+                const double pv = p_row[q];
+                const double s2p = s2p_row ? s2p_row[q] : 0.0;
+                const double da = pv - mu_a[q];
+                const double db = pv - mu_b[q];
+                const double da_sq = da * da;
+                const double db_sq = db * db;
+                double dav = va_eff[q] + s2p;
+                if (dav < eps_v) dav = eps_v;
+                double dbv = vb_eff[q] + s2p;
+                if (dbv < eps_v) dbv = eps_v;
+                double ll_a = -0.5 * (da_sq / dav + std::log(dav));
+                double ll_b = -0.5 * (db_sq / dbv + std::log(dbv));
+                if (d_perp > 0) {
+                    double r2_a = d2_row[a] - da_sq;
+                    if (r2_a < 0.0) r2_a = 0.0;
+                    double r2_b = d2_row[b] - db_sq;
+                    if (r2_b < 0.0) r2_b = 0.0;
+                    double s2o = (s2_tot > s2p) ? ((s2_tot - s2p) * inv_dp) : 0.0;
+                    double doa = voa_eff[q] + s2o;
+                    if (doa < eps_v) doa = eps_v;
+                    double dob = vob_eff[q] + s2o;
+                    if (dob < eps_v) dob = eps_v;
+                    ll_a -= 0.5 * (r2_a / doa + dp_d * std::log(doa));
+                    ll_b -= 0.5 * (r2_b / dob + dp_d * std::log(dob));
+                }
+                const double diff_ll = ll_b - ll_a;
+                if (diff_ll > 0.0) {
+                    wins[(size_t)b] += 1.0;
+                } else if (diff_ll < 0.0) {
+                    wins[(size_t)a] += 1.0;
+                } else {
+                    wins[(size_t)a] += 0.5;
+                    wins[(size_t)b] += 0.5;
+                }
+            }
+            int best_k = 0;
+            double best_score = -1e300;
+            for (int k = 0; k < K; ++k) {
+                if (!active_k[k]) continue;
+                const double sc = wins[(size_t)k] - 1e-12 * d2_row[k];
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_k = k;
+                }
+            }
+            s_out[i] = (int64_t)best_k;
+        }
+    }
+}
+
 } // extern "C"
+
+// ---------------------------------------------------------------------------
+// Zero-copy OpenMP weighted per-leaf CSR gene sum: out[k, g] = sum_{i: leaf[i]==k} w[i] * Y[i, g]
+// Strictly leaf-parallel via bucketed CSR rows -> 0 bytes float64 CSR upcast, 100% bit-exact 1t/4t/8t/16t!
+// ---------------------------------------------------------------------------
+template <typename TData, typename TIdx>
+static void csr_weighted_leaf_sum_impl(
+    int64_t N, int64_t G, int K,
+    const TData* ISOCLINE_RESTRICT data,
+    const TIdx* ISOCLINE_RESTRICT indices,
+    const int64_t* ISOCLINE_RESTRICT indptr,
+    const int32_t* ISOCLINE_RESTRICT leaf,
+    const double* ISOCLINE_RESTRICT w,
+    double* ISOCLINE_RESTRICT out
+) {
+    std::vector<int64_t> l_ptr((size_t)K + 1, 0);
+    for (int64_t i = 0; i < N; ++i) {
+        int k = (int)leaf[i];
+        if (k >= 0 && k < K) l_ptr[(size_t)k + 1]++;
+    }
+    for (int k = 0; k < K; ++k) l_ptr[(size_t)k + 1] += l_ptr[(size_t)k];
+    std::vector<int64_t> l_rows((size_t)l_ptr[(size_t)K]);
+    std::vector<int64_t> l_cur(l_ptr.begin(), l_ptr.begin() + (size_t)K);
+    for (int64_t i = 0; i < N; ++i) {
+        int k = (int)leaf[i];
+        if (k >= 0 && k < K) l_rows[(size_t)(l_cur[(size_t)k]++)] = i;
+    }
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int k = 0; k < K; ++k) {
+        double* ok = out + (size_t)k * (size_t)G;
+        for (int64_t g = 0; g < G; ++g) ok[g] = 0.0;
+        int64_t r0 = l_ptr[(size_t)k], r1 = l_ptr[(size_t)k + 1];
+        for (int64_t rr = r0; rr < r1; ++rr) {
+            int64_t i = l_rows[(size_t)rr];
+            double wi = w[i];
+            if (wi == 0.0) continue;
+            int64_t p0 = indptr[i], p1 = indptr[i + 1];
+            for (int64_t p = p0; p < p1; ++p) {
+                int64_t g = (int64_t)indices[p];
+                if (g >= 0 && g < G) ok[g] += wi * (double)data[p];
+            }
+        }
+    }
+}
+
+extern "C" {
+ISOCLINE_API void csr_weighted_leaf_sum_f32_i32_c(
+    int64_t N, int64_t G, int K,
+    const float* data, const int32_t* indices, const int64_t* indptr,
+    const int32_t* leaf, const double* w, double* out
+) { csr_weighted_leaf_sum_impl<float, int32_t>(N, G, K, data, indices, indptr, leaf, w, out); }
+
+ISOCLINE_API void csr_weighted_leaf_sum_f32_i64_c(
+    int64_t N, int64_t G, int K,
+    const float* data, const int64_t* indices, const int64_t* indptr,
+    const int32_t* leaf, const double* w, double* out
+) { csr_weighted_leaf_sum_impl<float, int64_t>(N, G, K, data, indices, indptr, leaf, w, out); }
+
+ISOCLINE_API void csr_weighted_leaf_sum_f64_i32_c(
+    int64_t N, int64_t G, int K,
+    const double* data, const int32_t* indices, const int64_t* indptr,
+    const int32_t* leaf, const double* w, double* out
+) { csr_weighted_leaf_sum_impl<double, int32_t>(N, G, K, data, indices, indptr, leaf, w, out); }
+
+ISOCLINE_API void csr_weighted_leaf_sum_f64_i64_c(
+    int64_t N, int64_t G, int K,
+    const double* data, const int64_t* indices, const int64_t* indptr,
+    const int32_t* leaf, const double* w, double* out
+) { csr_weighted_leaf_sum_impl<double, int64_t>(N, G, K, data, indices, indptr, leaf, w, out); }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy donor-parallel OpenMP stratum-tiled dispersion moments accumulator:
+// For cells with local_k[i] in [0, B_k), accumulates:
+//   sum_y2_out[(lk * D + d) * G + g] += Y[i, g]^2
+//   sum_ye_out[(lk * D + d) * G + g] += Y[i, g] * ell[i]
+// Strictly donor-parallel via pre-bucketed CSR row lists -> ZERO thread-local (B_k, D, G) copies,
+// 100% bit-exact 1t/4t/8t/16t parity, and bit-identical to fused Pass-2 accumulation!
+// ---------------------------------------------------------------------------
+template <typename TData, typename TIdx>
+static void csr_accum_disp_tile_impl(
+    int64_t N, int64_t G, int B_k, int D,
+    const TData* ISOCLINE_RESTRICT data,
+    const TIdx* ISOCLINE_RESTRICT indices,
+    const int64_t* ISOCLINE_RESTRICT indptr,
+    const int32_t* ISOCLINE_RESTRICT donor_idx,
+    const int32_t* ISOCLINE_RESTRICT local_k,
+    const double* ISOCLINE_RESTRICT ell,
+    const uint8_t* ISOCLINE_RESTRICT valid_kd,
+    double* ISOCLINE_RESTRICT sum_y2_out,
+    double* ISOCLINE_RESTRICT sum_ye_out
+) {
+    std::vector<int64_t> d_ptr((size_t)D + 1, 0);
+    for (int64_t i = 0; i < N; ++i) {
+        int lk = (int)local_k[i];
+        if (lk < 0 || lk >= B_k) continue;
+        int d = (int)donor_idx[i];
+        if (d >= 0 && d < D && valid_kd[(size_t)lk * (size_t)D + (size_t)d]) {
+            d_ptr[(size_t)d + 1]++;
+        }
+    }
+    for (int d = 0; d < D; ++d) d_ptr[(size_t)d + 1] += d_ptr[(size_t)d];
+    std::vector<int64_t> d_rows((size_t)d_ptr[(size_t)D]);
+    std::vector<int64_t> d_cur(d_ptr.begin(), d_ptr.begin() + (size_t)D);
+    for (int64_t i = 0; i < N; ++i) {
+        int lk = (int)local_k[i];
+        if (lk < 0 || lk >= B_k) continue;
+        int d = (int)donor_idx[i];
+        if (d >= 0 && d < D && valid_kd[(size_t)lk * (size_t)D + (size_t)d]) {
+            d_rows[(size_t)(d_cur[(size_t)d]++)] = i;
+        }
+    }
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int d = 0; d < D; ++d) {
+        int64_t r0 = d_ptr[(size_t)d], r1 = d_ptr[(size_t)d + 1];
+        for (int64_t rr = r0; rr < r1; ++rr) {
+            int64_t i = d_rows[(size_t)rr];
+            int lk = (int)local_k[i];
+            double ei = ell[i];
+            size_t base = ((size_t)lk * (size_t)D + (size_t)d) * (size_t)G;
+            double* y2_row = sum_y2_out + base;
+            double* ye_row = sum_ye_out + base;
+            int64_t p0 = indptr[i], p1 = indptr[i + 1];
+            for (int64_t p = p0; p < p1; ++p) {
+                int64_t g = (int64_t)indices[p];
+                if (g >= 0 && g < G) {
+                    double v = (double)data[p];
+                    y2_row[g] += v * v;
+                    ye_row[g] += v * ei;
+                }
+            }
+        }
+    }
+}
+
+extern "C" {
+ISOCLINE_API void csr_accum_disp_tile_f32_i32_c(
+    int64_t N, int64_t G, int B_k, int D,
+    const float* data, const int32_t* indices, const int64_t* indptr,
+    const int32_t* donor_idx, const int32_t* local_k, const double* ell, const uint8_t* valid_kd,
+    double* sum_y2_out, double* sum_ye_out
+) { csr_accum_disp_tile_impl<float, int32_t>(N, G, B_k, D, data, indices, indptr, donor_idx, local_k, ell, valid_kd, sum_y2_out, sum_ye_out); }
+
+ISOCLINE_API void csr_accum_disp_tile_f32_i64_c(
+    int64_t N, int64_t G, int B_k, int D,
+    const float* data, const int64_t* indices, const int64_t* indptr,
+    const int32_t* donor_idx, const int32_t* local_k, const double* ell, const uint8_t* valid_kd,
+    double* sum_y2_out, double* sum_ye_out
+) { csr_accum_disp_tile_impl<float, int64_t>(N, G, B_k, D, data, indices, indptr, donor_idx, local_k, ell, valid_kd, sum_y2_out, sum_ye_out); }
+
+ISOCLINE_API void csr_accum_disp_tile_f64_i32_c(
+    int64_t N, int64_t G, int B_k, int D,
+    const double* data, const int32_t* indices, const int64_t* indptr,
+    const int32_t* donor_idx, const int32_t* local_k, const double* ell, const uint8_t* valid_kd,
+    double* sum_y2_out, double* sum_ye_out
+) { csr_accum_disp_tile_impl<double, int32_t>(N, G, B_k, D, data, indices, indptr, donor_idx, local_k, ell, valid_kd, sum_y2_out, sum_ye_out); }
+
+ISOCLINE_API void csr_accum_disp_tile_f64_i64_c(
+    int64_t N, int64_t G, int B_k, int D,
+    const double* data, const int64_t* indices, const int64_t* indptr,
+    const int32_t* donor_idx, const int32_t* local_k, const double* ell, const uint8_t* valid_kd,
+    double* sum_y2_out, double* sum_ye_out
+) { csr_accum_disp_tile_impl<double, int64_t>(N, G, B_k, D, data, indices, indptr, donor_idx, local_k, ell, valid_kd, sum_y2_out, sum_ye_out); }
+}

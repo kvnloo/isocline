@@ -2,6 +2,7 @@
 from __future__ import annotations
 import warnings
 import numpy as np
+import pandas as pd
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 import scipy.special as special
@@ -161,11 +162,63 @@ def _colnorm_matrix_rank(X: np.ndarray) -> int:
     return int(np.linalg.matrix_rank(U))
 
 
+def _coerce_design_metadata_to_numpy(meta_donor, formula=None):
+    """Coerce pandas nullable/extension dtypes (Int64, Float64, boolean, string, ArrowDtype)
+    into a clean Patsy-compatible dict of NumPy / Categorical / list arrays (pandas 2.x & 3.x).
+
+    Rejects duplicate metadata column names referenced by `formula` while allowing unused duplicates.
+    """
+    if not isinstance(meta_donor, pd.DataFrame):
+        return meta_donor
+    dup_cols = set(meta_donor.columns[meta_donor.columns.duplicated()].tolist()) if not meta_donor.columns.is_unique else set()
+    if dup_cols and formula is not None:
+        import re as _re
+        try:
+            desc = patsy.ModelDesc.from_formula(formula)
+            codes = [f.code for t in (list(desc.lhs_termlist) + list(desc.rhs_termlist)) for f in t.factors]
+        except Exception:
+            codes = [str(formula)]
+        ref_names = set()
+        for code in codes:
+            ref_names.add(code.strip())
+            ref_names.update(_re.findall(r"[A-Za-z_][A-Za-z0-9_]*", code))
+            for _, qn in _re.findall(r"""Q\(\s*(['"])(.*?)\1\s*\)""", code):
+                ref_names.add(qn)
+        bad_dups = [c for c in dup_cols if c in ref_names or str(c) in ref_names]
+        if bad_dups:
+            raise ValueError(
+                f"Metadata contains duplicate column(s) {bad_dups!r} referenced by formula {formula!r}; "
+                "deduplicate metadata column names before calling isocline."
+            )
+    out = {}
+    for j in range(meta_donor.shape[1]):
+        col = meta_donor.columns[j]
+        if col in dup_cols:
+            continue
+        s = meta_donor.iloc[:, j]
+        dt = s.dtype
+        if isinstance(dt, pd.CategoricalDtype):
+            out[col] = s
+        elif isinstance(dt, pd.api.extensions.ExtensionDtype) or str(dt) in ("str", "string"):
+            if pd.api.types.is_bool_dtype(dt):
+                out[col] = s.to_numpy(dtype=np.float64, na_value=np.nan) if s.isna().any() else s.to_numpy(dtype=bool)
+            elif pd.api.types.is_numeric_dtype(dt):
+                out[col] = s.to_numpy(dtype=np.float64, na_value=np.nan)
+            else:
+                na_mask = s.isna().to_numpy(dtype=bool)
+                vals_obj = s.to_numpy(dtype=object, na_value=None)
+                out[col] = [None if is_na else str(v) for v, is_na in zip(vals_obj, na_mask)]
+        else:
+            out[col] = s
+    return out
+
+
 def build_design_and_contrast_full(meta_donor, formula: str, contrast):
     """Build full-rank donor design X = [X0, X1] AND preserve exact raw (X_raw, L_raw)
     before linear-contrast rotation so per-state estimability never operates on rotated columns."""
+    design_data = _coerce_design_metadata_to_numpy(meta_donor, formula=formula)
     try:
-        dmat = patsy.dmatrix(formula, data=meta_donor, return_type="dataframe", NA_action=patsy.NAAction(on_NA="raise"))
+        dmat = patsy.dmatrix(formula, data=design_data, return_type="dataframe", NA_action=patsy.NAAction(on_NA="raise"))
     except patsy.PatsyError as exc:
         raise ValueError(f"Invalid design formula or missing (NaN) values in metadata for {formula!r}: {exc}") from exc
 
@@ -573,6 +626,9 @@ def compute_strata_sufficient_stats(
     # and ZERO (K, D, G) scratch arrays!
     rss_k = np.zeros((K, G), dtype=np.float64)
     occ_k = np.zeros((K, G), dtype=np.int64)
+    _fuse_disp = bool((not is_bulk_single_row) and (K * D * G <= 16_000_000))
+    sum_y2_kdg = np.zeros((K, D, G), dtype=np.float64) if _fuse_disp else None
+    sum_ye_kdg = np.zeros((K, D, G), dtype=np.float64) if _fuse_disp else None
     den_psi = np.zeros((K, G), dtype=np.float64)
     valid_mc = (L > 0.0) & (rho < 0.999) & (pos_cnt_kd >= 2)
     has_multi_cell = bool(np.any(valid_mc))
@@ -585,6 +641,7 @@ def compute_strata_sufficient_stats(
                 accumulate_psi_chunk(
                     blk, d_c, s_c, ell_c, K, D, G, C, L, S2, pos_cnt_kd,
                     rss_k, backend=backend, occ_out=occ_k,
+                    sum_y2_out=sum_y2_kdg, sum_ye_out=sum_ye_kdg,
                 )
             else:
                 arr_c = np.asarray(blk, dtype=np.float64)
@@ -601,7 +658,10 @@ def compute_strata_sufficient_stats(
                         lam = C[k, d] / L[k, d]
                         yc = arr_c[mkd]
                         ec = ell_c[mkd][:, None]
-                        rss_k[k] += np.sum(yc * yc, axis=0) - 2.0 * lam * np.sum(yc * ec, axis=0)
+                        q_dc = np.sum(yc * yc, axis=0); ye_dc = np.sum(yc * ec, axis=0)
+                        rss_k[k] += q_dc - 2.0 * lam * ye_dc
+                        if sum_y2_kdg is not None: sum_y2_kdg[k, d] += q_dc
+                        if sum_ye_kdg is not None: sum_ye_kdg[k, d] += ye_dc
                         occ_k[k] += np.sum(yc > 0.0, axis=0)
 
         for k in range(K):
@@ -714,7 +774,12 @@ def compute_strata_sufficient_stats(
     out_dict = {
         "C": C, "L": L, "kappa": kappa, "rho": rho, "psi_cell": psi_cell,
         "count": cnt, "ell": ell, "frac_non_int": frac_ni,
-        "kappa_kg": kappa_kg, "depth_ratio_kd": depth_ratio_kd,
+        "kappa_kg": kappa_kg, "depth_ratio_kd": depth_ratio_kd, "S2_kd": S2, "T3_kd": T3, "pos_cnt_kd": pos_cnt_kd, "sum_y2_kdg": sum_y2_kdg, "sum_ye_kdg": sum_ye_kdg,
+        "_disp_tile_ctx": (
+            {"Y": Y, "donor_idx": donor_idx, "stratum_idx": stratum_idx, "ell": ell, "chunk_size": chunk_size, "backend": backend}
+            if ((not is_bulk_single_row) and (not _fuse_disp) and has_multi_cell)
+            else None
+        ),
     }
     return out_dict
 
@@ -760,10 +825,10 @@ def _dispersion_design(Xa: np.ndarray, block_id=None):
         _, bid_a = np.unique(block_id, return_inverse=True)
         B_a = int(np.max(bid_a)) + 1
         m_b = np.maximum(np.bincount(bid_a, minlength=B_a).astype(np.float64), 1.0)
-        X_bc, _ = _block_center(Xa, bid_a, B_a, m_b)
-        x_orig_scale = np.max(np.abs(Xa), axis=0)
+        from ._estimability import _within_block_center_design
+        X_bc = _within_block_center_design(Xa, bid_a, B_a)
         x_bc_max = np.max(np.abs(X_bc), axis=0)
-        nz_bc = (x_orig_scale > 0.0) & (x_bc_max > 1e-12 * np.maximum(x_orig_scale, 1e-300))
+        nz_bc = x_bc_max > 0.0
         if np.any(nz_bc):
             X_bc_n = X_bc[:, nz_bc] / x_bc_max[nz_bc][None, :]
             X_bc_n = X_bc_n / np.maximum(np.linalg.norm(X_bc_n, axis=0, keepdims=True), 1e-300)
@@ -1478,7 +1543,7 @@ def asymmetric_ash_shrink(
     se_hat: np.ndarray,
     df_vec: np.ndarray,
     *,
-    max_iter: int = 250,
+    max_iter: int = 2000,
 ):
     """Zero-tuning translation-equivariant Asymmetric Unimodal Scale-Mixture NPMLE shrinkage.
 
@@ -1492,11 +1557,18 @@ def asymmetric_ash_shrink(
     se = np.asarray(se_hat, dtype=np.float64)
     df = np.asarray(df_vec, dtype=np.float64)
     G = len(beta)
-    valid = np.isfinite(beta) & np.isfinite(se) & (se > 1e-12) & np.isfinite(df) & (df >= 0.5)
+    valid0 = np.isfinite(beta) & np.isfinite(se) & (se > 0.0) & np.isfinite(df) & (df >= 0.5)
+    if int(np.sum(valid0)) < 10:
+        return beta.copy(), se.copy(), np.full(G, 0.5)
+    # Exact scale-equivariant normalization: run ASH in dimensionless median(se') == 1 units!
+    scale = float(np.median(se[valid0]))
+    if not np.isfinite(scale) or scale <= 0.0:
+        return beta.copy(), se.copy(), np.full(G, 0.5)
+    valid = valid0 & (se > 1e-12 * scale)
     if int(np.sum(valid)) < 10:
         return beta.copy(), se.copy(), np.full(G, 0.5)
 
-    bv, sv, dv = beta[valid], se[valid], df[valid]
+    bv, sv, dv = beta[valid] / scale, se[valid] / scale, df[valid]
     n_v = float(len(bv))
 
     # Stage 1: Identifiable shared null mode m pinned strictly by null-spike Student-t weights
@@ -1661,8 +1733,8 @@ def asymmetric_ash_shrink(
     out_mean = np.zeros(G, dtype=np.float64)
     out_sd = se.copy()
     out_lfsr = np.ones(G, dtype=np.float64)
-    out_mean[valid] = post_mean
-    out_sd[valid] = post_sd
+    out_mean[valid] = post_mean * scale
+    out_sd[valid] = post_sd * scale
     out_lfsr[valid] = lfsr_v
     return out_mean, out_sd, out_lfsr
 
@@ -2003,7 +2075,7 @@ def _estimate_block_random_intercept_var_infl(
         Q_X, B_ind, BQ, m_b, p, Da, B, rho_fit=rho_fit,
     )
     # Exact identifiability guard: separating sigma^2_within from sigma^2_between requires >= 1 residual df each
-    # (e.g. a single complete pair plus single-visit patients has df_within_raw < 1 -> fall back to unblocked OLS).
+    # (e.g. 1 complete pair + singletons has df_within_raw < 1 -> set rho = 0, df = Da - p inside the random-intercept solver).
     if df_within_raw < 1.0 - 1e-9 or df_between_raw < 1.0 - 1e-9:
         return np.ones(Ge, dtype=np.float64), 0.0, float(Da - p), np.zeros(Ge, dtype=np.float64)
 
@@ -2233,11 +2305,14 @@ def within_block_design(X0: np.ndarray, X1: np.ndarray, block_id: np.ndarray, cl
     _, cl = np.unique(cluster_id, return_inverse=True)
     n_cl = int(np.max(cl)) + 1
 
+    from ._estimability import _within_block_center_design
+    def _exact_blk_center(M_in: np.ndarray) -> np.ndarray:
+        return _within_block_center_design(M_in, blk, n_blk)
+
     if p0 > 0:
-        X0_bc, _ = _block_center(X0, blk, n_blk, cnt)
-        c0_raw = np.max(np.abs(X0), axis=0)
+        X0_bc = _exact_blk_center(X0)
         c0_bc = np.max(np.abs(X0_bc), axis=0)
-        nz_x0 = (c0_raw > 0.0) & (c0_bc > float(max(X0.shape)) * np.finfo(np.float64).eps * c0_raw)
+        nz_x0 = c0_bc > 0.0
         if np.any(nz_x0):
             U0_n = X0_bc[:, nz_x0] / c0_bc[nz_x0][None, :]
             U0_n = U0_n / np.maximum(np.linalg.norm(U0_n, axis=0, keepdims=True), 1e-300)
@@ -2253,14 +2328,14 @@ def within_block_design(X0: np.ndarray, X1: np.ndarray, block_id: np.ndarray, cl
         r0_blk = 0
         X0_blk = np.empty((n, 0), dtype=np.float64)
 
-    X1_bc, _ = _block_center(X1, blk, n_blk, cnt)
-    X1_orth = X1_bc - (u0[:, :r0_blk] @ (u0[:, :r0_blk].T @ X1_bc) if r0_blk > 0 else 0.0)
-    c1_raw = np.max(np.abs(X1), axis=0)
-    if np.any(c1_raw <= 0.0):
+    X1_bc = _exact_blk_center(X1)
+    c1_bc = np.max(np.abs(X1_bc), axis=0)
+    if np.any(c1_bc <= 0.0):
         return X0_blk, X1_bc, 0, np.zeros(n_cl, dtype=bool)
-    U1_raw = X1 / c1_raw[None, :]
-    U1_orth = X1_orth / c1_raw[None, :]
-    tol = 1e-8 * max(float(np.linalg.norm(U1_raw)), 1e-300)
+    X1_orth = X1_bc - (u0[:, :r0_blk] @ (u0[:, :r0_blk].T @ X1_bc) if r0_blk > 0 else 0.0)
+    U1_bc = X1_bc / c1_bc[None, :]
+    U1_orth = X1_orth / c1_bc[None, :]
+    tol = 1e-8 * max(float(np.linalg.norm(U1_bc)), 1e-300)
     estimable = int(np.sum(np.linalg.svd(U1_orth, compute_uv=False) > tol)) == q
     if not estimable:
         return X0_blk, X1_bc, 0, np.zeros(n_cl, dtype=bool)
@@ -2545,7 +2620,7 @@ def fit_isocline_atom(
         if q == 1:
             xj = T_sb[:, 0]
             xj_span = float(np.max(xj) - np.min(xj))
-            if xj_span > 1e-12:
+            if xj_span > 0.0:
                 se_span = np.sqrt(np.maximum(Finv_full[:, p0_eff, p0_eff] * se_var_scale_0 * (xj_span ** 2), 1e-12))
                 delta_c, var_dc = _contrast_mode_refinement(beta_full[p0_eff, :] * xj_span, se_span, geff_ratio, mu_eff=mu_harm_sb)
                 if abs(delta_c) > 1e-5:
@@ -2619,10 +2694,12 @@ def fit_isocline_atom(
 
     if use_re_gls:
         s2_raw = s2_wh_gls
-        df_eb_in = df_eff
     else:
         s2_raw = np.where(denom_e > 1e-4, np.sum(dev_full, axis=0) / np.maximum(denom_e, 1e-6), np.nan)
-        df_eb_in = df_eff
+    # Estimate cross-gene prior (d0_vec, s2_prior) using undeflated sample df_count so heavy-tail
+    # kurtosis deflation does not double-subtract from robust log-dispersion variance and slam d0 -> 100.
+    # Then form BOTH s2_post and df_total self-consistently using the kurtosis-effective sample df_eff!
+    df_eb_in = np.maximum(df_count, 0.5)
 
     log_mean = np.log1p(np.mean(Ca / La[:, None], axis=0) * np.median(La))
     mean_mu_eff = np.mean(mu_full / np.maximum(ka[:, None], 1e-12), axis=0)
@@ -2630,11 +2707,18 @@ def fit_isocline_atom(
     eb = smyth_phipson_eb(
         s2_raw, df_eb_in, log_mean=log_mean, mean_mu_eff=mean_mu_eff, df_info_frac=df_info_frac, robust=True,
     )
-    s2_post = eb["s2_post"]
+    d0_v = eb["d0_vec"]
+    s2_p = eb["s2_prior"]
+    df_k4_tot = np.maximum(df_eff + d0_v, 0.5)
+    s2_post = np.where(
+        np.isfinite(s2_raw) & (s2_raw > 0.0),
+        (df_eff * s2_raw + d0_v * s2_p) / np.maximum(df_eff + d0_v, 1e-12),
+        s2_p,
+    )
     if use_re_gls:
-        df_total = np.maximum(eb["df_total"] * re_df_ratio, 0.5)
+        df_total = np.maximum(df_k4_tot * re_df_ratio, 0.5)
     else:
-        df_total = eb["df_total"]
+        df_total = df_k4_tot
 
 
     beta_c = beta_full[p0_eff:, :]
@@ -2923,7 +3007,6 @@ def fit_joint_stratum_global(
 
     beta_c_all = np.empty((q, Ge), dtype=np.float64)
     finv_cc_all = np.empty((Ge, q, q), dtype=np.float64)
-    delta_D_all = np.empty(Ge, dtype=np.float64)
     conv_all = np.empty(Ge, dtype=bool)
     s2_clus_all = np.empty(Ge, dtype=np.float64)
     V_gauge_all = np.zeros((Ge, q, q), dtype=np.float64)
@@ -3142,7 +3225,6 @@ def fit_joint_stratum_global(
 
         beta_c_all[:, s:e] = bc
         finv_cc_all[s:e] = fcc
-        delta_D_all[s:e] = pf["delta_D"]
         conv_all[s:e] = pf["converged"]
 
     # Compute cluster-level donor kurtosis on unit-variance, contrast-order-invariant cluster residuals r_cl_store
@@ -3163,8 +3245,33 @@ def fit_joint_stratum_global(
     s2_post = eb["s2_post"]
     df_total = eb["df_total"]
 
-    gauge_infl = _invariant_gauge_inflation(s2_post, finv_cc_all, V_gauge_all)
-    F_stat = (delta_D_all / q) / np.maximum(s2_post * gauge_infl, 1e-12)
+    # Exact GL(q)-invariant donor-clustered Wald F-statistic:
+    #   F_g = beta_c^T (s2_post * Finv_cc + V_gauge)^{-1} beta_c / q
+    # Avoids unclustered (K*D)-row quasi-separated deviance inflation when a single donor expresses
+    # a gene across K strata (e.g. XAGE3 / XIST under strata_key=), and is continuous with lfc_threshold > 0.
+    if q == 1:
+        V_tot_00 = s2_post * finv_cc_all[:, 0, 0] + V_gauge_all[:, 0, 0]
+        F_stat = np.where(V_tot_00 > 1e-30, (beta_c_all[0] ** 2) / np.maximum(V_tot_00, 1e-30), 0.0)
+    else:
+        F_stat = np.zeros(Ge, dtype=np.float64)
+        V_tot_all = s2_post[:, None, None] * finv_cc_all + V_gauge_all
+        eps_q = float(np.finfo(np.float64).eps) * float(max(q, 1))
+        for gi in range(Ge):
+            Vg = 0.5 * (V_tot_all[gi] + V_tot_all[gi].T)
+            bg = beta_c_all[:, gi]
+            if not (np.all(np.isfinite(Vg)) and np.all(np.isfinite(bg))):
+                continue
+            try:
+                Lg = np.linalg.cholesky(Vg)
+                zg = np.linalg.solve(Lg, bg)
+                F_stat[gi] = float(np.dot(zg, zg)) / float(q)
+            except np.linalg.LinAlgError:
+                ev_v, Q_v = np.linalg.eigh(Vg)
+                em_v = float(np.max(ev_v)) if ev_v.size > 0 else 0.0
+                kp_v = ev_v > eps_q * max(em_v, 1e-300)
+                if np.any(kp_v):
+                    proj_v = Q_v[:, kp_v].T @ bg
+                    F_stat[gi] = float(np.sum((proj_v ** 2) / ev_v[kp_v])) / float(q)
 
     lfc_e = np.zeros(Ge)
     se_e = np.full(Ge, np.nan)
@@ -3209,3 +3316,357 @@ def fit_joint_stratum_global(
         "n_clusters": int(B_cl), "df_cluster": float(df_cl),
     }
 
+
+
+def fit_companion_dispersion_test(
+    st: dict,
+    valid_strata: np.ndarray,
+    X: np.ndarray,
+    p0: int,
+    tested_mask: np.ndarray,
+    block_id: np.ndarray | None = None,
+    X_raw: np.ndarray | None = None,
+    L_raw: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact depth-invariant biological CV^2 companion dispersion test via linear estimating equation.
+
+    Consumes fused Pass-2 `(sum_y2_kdg, sum_ye_kdg)` when `K * D * G <= 16M` (zero extra matrix passes),
+    and seamlessly streams memory-bounded stratum tiles (`<= 256 MB` buffer) for larger `K * D * G > 16M`
+    with exact parity across integer and floating-point CSR dtypes (returns NaN on bulk, `q > 1`, `< 4` donors/blocks, or between-block `block=` contrasts with within-block covariates).
+    Certifies exact leave-one-independent-unit deletion-rank estimability via `_estimability.resolve_stratum_design`
+    on raw `(X_raw, L_raw)`, centers within-block designs with rounding-noise immunity before order-invariant SVD
+    projection, and aggregates between-block repeat visits at the independent patient/block level.
+    """
+    from ._estimability import resolve_stratum_design, _within_block_exact_center, _within_block_center_design, _col_unit_normalize, _exact_split_L
+
+    C_kdg = st["C"]
+    K, D, G = C_kdg.shape
+    p_disp = np.full(G, np.nan, dtype=np.float64)
+    q_disp = np.full(G, np.nan, dtype=np.float64)
+    sum_y2_kdg = st.get("sum_y2_kdg")
+    sum_ye_kdg = st.get("sum_ye_kdg")
+    tile_ctx = st.pop("_disp_tile_ctx", None)
+    S2_kd = st.get("S2_kd")
+    T3_kd = st.get("T3_kd")
+    pos_cnt_kd = st.get("pos_cnt_kd")
+    q_c = X.shape[1] - p0
+    has_fused = (sum_y2_kdg is not None) and (sum_ye_kdg is not None)
+    if (not has_fused and tile_ctx is None) or S2_kd is None or T3_kd is None or pos_cnt_kd is None or q_c != 1 or K == 0 or D < 4:
+        return p_disp, q_disp
+
+    val_k = np.where(valid_strata)[0]
+    if len(val_k) == 0:
+        return p_disp, q_disp
+
+    L_kd = st["L"]
+    kappa_kd = st["kappa"]
+    kappa_kg = st.get("kappa_kg")
+    depth_ratio_kd = st.get("depth_ratio_kd")
+    rho_kd = np.where(L_kd > 0.0, S2_kd / np.maximum(L_kd ** 2, 1e-30), 1.0)
+    sp3_kd = np.where(L_kd > 0.0, T3_kd / np.maximum(L_kd ** 3, 1e-30), 1.0)
+    c_psi_kd = rho_kd - 2.0 * sp3_kd + rho_kd * rho_kd
+    valid_kd = (L_kd > 0.0) & (pos_cnt_kd >= 2) & (rho_kd < 0.99) & (c_psi_kd > 1e-9)
+
+    n_vk = len(val_k)
+    p_k_mat = np.ones((n_vk, G), dtype=np.float64)
+    tested_disp = np.zeros(G, dtype=bool)
+    p_cols = X.shape[1]
+
+    # Retain raw (X_raw, L_raw) whenever supplied (falls back cleanly to (X, e_last) for direct callers)
+    if X_raw is not None and L_raw is not None:
+        X_use = np.asarray(X_raw, dtype=np.float64)
+        L_use = np.atleast_2d(np.asarray(L_raw, dtype=np.float64))
+    else:
+        X_use = np.asarray(X, dtype=np.float64)
+        L_use = np.zeros((1, p_cols), dtype=np.float64)
+        L_use[0, -1] = 1.0
+    C0_raw, C1_raw, _, _ = _exact_split_L(L_use)
+
+    def _svd_orth_basis(M: np.ndarray, ref_scale: np.ndarray | None = None) -> np.ndarray:
+        """Column-scale-invariant, column-order-invariant orthonormal basis of col(M),
+        pruning pure <= eps*max(n,p) floating-point rounding residuals relative to pre-centering column scales!"""
+        if M.shape[1] == 0:
+            return np.empty((M.shape[0], 0), dtype=np.float64)
+        cmax = np.max(np.abs(M), axis=0)
+        eps = float(np.finfo(np.float64).eps)
+        if ref_scale is not None:
+            nz = cmax > (16.0 * eps * float(max(M.shape[0], M.shape[1])) * np.maximum(ref_scale, 1e-300))
+        else:
+            nz = cmax > 0.0
+        if not np.any(nz):
+            return np.empty((M.shape[0], 0), dtype=np.float64)
+        U_m, sc_m = _col_unit_normalize(M[:, nz])
+        nz2 = sc_m > 0.0
+        if not np.any(nz2):
+            return np.empty((M.shape[0], 0), dtype=np.float64)
+        u_s, s_v, _ = np.linalg.svd(U_m[:, nz2], full_matrices=False)
+        smax = float(s_v[0]) if s_v.size else 0.0
+        if smax <= 0.0:
+            return np.empty((M.shape[0], 0), dtype=np.float64)
+        tol = eps * float(max(M.shape[0], M.shape[1])) * smax
+        return u_s[:, s_v > tol].copy()
+
+    # Legitimate memory-bounded stratum tiling when K*D*G > 16M (<= 256 MB buffer; bit-identical to fused Pass-2!)
+    tile_cap = max(1, 16_000_000 // max(D * G, 1)) if not has_fused else max(n_vk, 1)
+    from ._backends import csr_accum_disp_tile_zero_copy_cpp
+
+    for t0 in range(0, n_vk, tile_cap):
+        t1 = min(t0 + tile_cap, n_vk)
+        tile_ks = val_k[t0:t1]
+        B_kt = len(tile_ks)
+        if has_fused:
+            y2_src = sum_y2_kdg
+            ye_src = sum_ye_kdg
+        else:
+            y2_src = np.zeros((B_kt, D, G), dtype=np.float64)
+            ye_src = np.zeros((B_kt, D, G), dtype=np.float64)
+            k_to_lk = np.full(K, -1, dtype=np.int32)
+            for lk_i, k_orig in enumerate(tile_ks):
+                k_to_lk[int(k_orig)] = lk_i
+            vkd_tile = valid_kd[tile_ks]
+            Y_t = tile_ctx["Y"]
+            d_all_t = tile_ctx["donor_idx"]
+            s_all_t = tile_ctx["stratum_idx"]
+            ell_all_t = tile_ctx["ell"]
+            lk_all = np.where((s_all_t >= 0) & (s_all_t < K), k_to_lk[np.clip(s_all_t, 0, max(K - 1, 0))], -1).astype(np.int32)
+            is_csr_t = sp.isspmatrix_csr(Y_t) or isinstance(Y_t, sp.csr_array)
+            used_cpp_t = False
+            if is_csr_t and tile_ctx.get("backend", "auto") != "numpy":
+                used_cpp_t = csr_accum_disp_tile_zero_copy_cpp(Y_t, d_all_t, lk_all, ell_all_t, vkd_tile, y2_src, ye_src)
+            if not used_cpp_t:
+                for cs, ce, blk in iter_row_chunks(Y_t, chunk_size=int(tile_ctx.get("chunk_size", 32_768))):
+                    lk_c = lk_all[cs:ce]
+                    if not np.any(lk_c >= 0):
+                        continue
+                    d_c = d_all_t[cs:ce]
+                    ell_c = ell_all_t[cs:ce]
+                    if sp.issparse(blk):
+                        blk_csr = blk if (sp.isspmatrix_csr(blk) or isinstance(blk, sp.csr_array)) else blk.tocsr()
+                        if blk_csr.data.dtype not in (np.float32, np.float64):
+                            blk_csr = blk_csr.astype(np.float64)
+                        if tile_ctx.get("backend", "auto") != "numpy" and csr_accum_disp_tile_zero_copy_cpp(blk_csr, d_c, lk_c, ell_c, vkd_tile, y2_src, ye_src):
+                            continue
+                        for lk_i in range(B_kt):
+                            ml = (lk_c == lk_i)
+                            if not np.any(ml): continue
+                            for d_i in range(D):
+                                if not vkd_tile[lk_i, d_i]: continue
+                                mld = np.flatnonzero(ml & (d_c == d_i))
+                                if len(mld) == 0: continue
+                                sub = blk_csr[mld].astype(np.float64, copy=False)
+                                y2_src[lk_i, d_i] += np.asarray(sub.power(2).sum(axis=0)).ravel()
+                                ye_src[lk_i, d_i] += np.asarray(ell_c[mld] @ sub).ravel()
+                    else:
+                        arr_c = np.asarray(blk, dtype=np.float64)
+                        for lk_i in range(B_kt):
+                            ml = (lk_c == lk_i)
+                            if not np.any(ml): continue
+                            for d_i in range(D):
+                                if not vkd_tile[lk_i, d_i]: continue
+                                mld = ml & (d_c == d_i)
+                                if not np.any(mld): continue
+                                yc = arr_c[mld]
+                                y2_src[lk_i, d_i] += np.sum(yc * yc, axis=0)
+                                ye_src[lk_i, d_i] += ell_c[mld] @ yc
+
+        for lk_i, k in enumerate(tile_ks):
+            slot = t0 + lk_i
+            k_buf = k if has_fused else lk_i
+            act = valid_kd[k]
+            if int(np.sum(act)) < p_cols + 2:
+                continue
+
+            # Certify exact deletion-rank leave-one-independent-unit estimability on raw (X_use, L_use)!
+            est_k = resolve_stratum_design(X_use, L_use, act, block_id=block_id, require_replication=True)
+            if not est_k["supported"]:
+                continue
+
+            Xu_raw = X_use[act]
+            Ck_raw = C_kdg[k, act]
+            Lk_raw = L_kd[k, act]
+            rh_raw = rho_kd[k, act]
+            cp_raw = c_psi_kd[k, act]
+            s2_y_raw = y2_src[k_buf, act]
+            sy_e_raw = ye_src[k_buf, act]
+
+            lam_k = Ck_raw / Lk_raw[:, None]
+            rss_k = np.maximum(s2_y_raw - 2.0 * lam_k * sy_e_raw + (lam_k * lam_k) * S2_kd[k, act, None], 0.0)
+            if kappa_kg is not None and depth_ratio_kd is not None:
+                kap = np.maximum(1.0 + depth_ratio_kd[k, act, None] * (kappa_kg[k][None, :] - 1.0), 1.0)
+            else:
+                kap = kappa_kd[k, act, None]
+
+            L2 = (Lk_raw * Lk_raw)[:, None]
+            A_raw = (rss_k - kap * Ck_raw * (1.0 - rh_raw)[:, None]) / (cp_raw[:, None] * L2)
+            B_raw = np.maximum(Ck_raw * Ck_raw - s2_y_raw, 0.0) / ((1.0 - rh_raw)[:, None] * L2)
+
+            blk_a = block_id[act] if block_id is not None else None
+            use_cluster_blk = False
+            if blk_a is not None:
+                uniq_b, inv_b = np.unique(blk_a, return_inverse=True)
+                nb_u = len(uniq_b)
+                same_x_in_blk = not bool(np.any(_within_block_center_design(Xu_raw, inv_b, nb_u) != 0.0))
+                if same_x_in_blk:
+                    cnt_b = np.bincount(inv_b, minlength=nb_u).astype(np.float64)[:, None]
+                    A_dg = np.zeros((nb_u, G), dtype=np.float64)
+                    B_dg = np.zeros((nb_u, G), dtype=np.float64)
+                    Ck = np.zeros((nb_u, G), dtype=np.float64)
+                    np.add.at(A_dg, inv_b, A_raw); A_dg /= cnt_b
+                    np.add.at(B_dg, inv_b, B_raw); B_dg /= cnt_b
+                    np.add.at(Ck, inv_b, Ck_raw); Ck /= cnt_b
+                    first_b = np.array([int(np.flatnonzero(inv_b == bi)[0]) for bi in range(nb_u)], dtype=np.int64)
+                    Xu_a = Xu_raw[first_b]
+                    est_blk = resolve_stratum_design(Xu_a, L_use, np.ones(nb_u, dtype=bool), block_id=None, require_replication=True)
+                    if not est_blk["supported"]:
+                        continue
+                    X_str_a = est_blk["X_stratum"]
+                    p0_str_a = int(est_blk["p0_stratum"])
+                    blk_u = None
+                else:
+                    A_dg, B_dg, Ck, Xu_a = A_raw, B_raw, Ck_raw, Xu_raw
+                    X_str_a = est_k["X_stratum"][act]
+                    p0_str_a = int(est_k["p0_stratum"])
+                    blk_u = inv_b
+                    use_cluster_blk = True
+            else:
+                A_dg, B_dg, Ck, Xu_a = A_raw, B_raw, Ck_raw, Xu_raw
+                X_str_a = est_k["X_stratum"][act]
+                p0_str_a = int(est_k["p0_stratum"])
+                blk_u = None
+
+            Da = int(Xu_a.shape[0])
+            if use_cluster_blk:
+                nb_u = int(np.max(blk_u)) + 1
+                if nb_u < 4:
+                    continue
+                # v0.7.0: Center RAW Xu_a within each independent block FIRST, then split via exact rational (C0_raw, C1_raw)!
+                # Zero 2^-52 rotated nuisance residual amplification across arbitrary category orderings ([A,B,C] vs [C,A,B])!
+                # Zero exact block-constant raw columns BEFORE centering so +/-2^39 block offsets never cancel or prune real 0/1 contrasts!
+                X_bc_raw = _within_block_center_design(Xu_a, blk_u, nb_u)
+                N_bc = X_bc_raw @ C0_raw if C0_raw.shape[1] > 0 else np.empty((Da, 0), dtype=np.float64)
+                W_bc = (X_bc_raw @ C1_raw)[:, 0]
+                # per-direction: exact per-direction cancellation bound |X_bc_raw| @ |C0_raw| so unrelated column scales (e.g. z*2^-42, t*2^42) never zero another column!
+                ref_n = np.max(np.abs(X_bc_raw) @ np.abs(C0_raw), axis=0) if N_bc.shape[1] > 0 else None
+                Q0_u = _svd_orth_basis(N_bc, ref_scale=ref_n)
+                xc_b = W_bc.astype(np.float64)
+                if Q0_u.shape[1] > 0:
+                    xc_b = xc_b - Q0_u @ (Q0_u.T @ xc_b)
+                    xc_b = xc_b - Q0_u @ (Q0_u.T @ xc_b)
+                nc_b = float(np.linalg.norm(xc_b))
+                if nc_b <= 1e-12 * max(float(np.linalg.norm(W_bc)), 1e-300):
+                    continue
+                q_c_u = xc_b / nc_b
+                Q_full_u = np.column_stack([Q0_u, q_c_u]) if Q0_u.shape[1] > 0 else q_c_u[:, None]
+                blk_q2 = np.bincount(blk_u, weights=q_c_u * q_c_u, minlength=nb_u)
+                n_act_b = int(np.sum(blk_q2 > 1e-12))
+                df_res = min(max(n_act_b - 1, 0), max(int(est_k["df_resid_active"]), 0))
+                if df_res < 2:
+                    continue
+            else:
+                # Use exact certified [F_fit, L1_fit] from resolve_stratum_design (already 1-ULP pruned & category-order invariant!)
+                Q0_u = _svd_orth_basis(X_str_a[:, :p0_str_a]) if p0_str_a > 0 else np.empty((Da, 0), dtype=np.float64)
+                xc_u = X_str_a[:, -1].astype(np.float64)
+                if Q0_u.shape[1] > 0:
+                    xc_u = xc_u - Q0_u @ (Q0_u.T @ xc_u)
+                    xc_u = xc_u - Q0_u @ (Q0_u.T @ xc_u)
+                nc_u = float(np.linalg.norm(xc_u))
+                if nc_u <= 1e-12 * max(float(np.linalg.norm(X_str_a[:, -1])), 1e-300):
+                    continue
+                q_c_u = xc_u / nc_u
+                Q_full_u = np.column_stack([Q0_u, q_c_u]) if Q0_u.shape[1] > 0 else q_c_u[:, None]
+                h_diag = np.sum(Q_full_u * Q_full_u, axis=1)
+                if float(np.max(h_diag)) >= 1.0 - 1e-6:
+                    continue
+                df_res = Da - Q_full_u.shape[1]
+                if df_res < 2:
+                    continue
+
+            B_sum = np.sum(B_dg, axis=0)
+            A_sum = np.sum(A_dg, axis=0)
+            B_bar = B_sum / float(Da)
+            ok_g = (B_sum > 1e-24) & (np.sum(B_dg > 0.0, axis=0) >= (p_cols + 2))
+            if not np.any(ok_g):
+                continue
+
+            if not use_cluster_blk:
+                pos_bg = (B_dg[:, ok_g] > 0.0)
+                q2_pos = (q_c_u * q_c_u)[:, None] * pos_bg
+                q2_tot = np.sum(q2_pos, axis=0)
+                q2_max = np.max(q2_pos, axis=0)
+                pos_side_lo = np.sum(pos_bg & (q_c_u[:, None] < -1e-12), axis=0)
+                pos_side_hi = np.sum(pos_bg & (q_c_u[:, None] > 1e-12), axis=0)
+                gene_est = (q2_tot > 1e-12) & (q2_max < (1.0 - 1e-6) * q2_tot) & (pos_side_lo >= 2) & (pos_side_hi >= 2)
+                ok_idx = np.flatnonzero(ok_g)[gene_est]
+                if len(ok_idx) == 0:
+                    continue
+                ok_g = np.zeros(G, dtype=bool)
+                ok_g[ok_idx] = True
+
+            psi_0 = np.maximum(A_sum[ok_g] / B_sum[ok_g], 0.0)
+            R_dg = (A_dg[:, ok_g] - psi_0[None, :] * B_dg[:, ok_g]) / ((1.0 + psi_0[None, :]) * B_bar[None, ok_g])
+
+            if use_cluster_blk:
+                R_bc = _within_block_exact_center(R_dg, blk_u, nb_u)
+                resid = R_bc - Q_full_u @ (Q_full_u.T @ R_bc)
+                beta_c_q = q_c_u @ R_bc
+                S_blk = np.zeros((nb_u, R_bc.shape[1]), dtype=np.float64)
+                np.add.at(S_blk, blk_u, q_c_u[:, None] * resid)
+                v_cl = (float(n_act_b) / float(max(n_act_b - 1, 1))) * np.sum(S_blk * S_blk, axis=0)
+                eb_h = smyth_phipson_eb(v_cl, np.full(int(np.sum(ok_g)), float(df_res)), log_mean=np.log1p(Ck[:, ok_g].mean(axis=0)), robust=True)
+                t_stat = np.abs(beta_c_q) / np.sqrt(np.maximum(eb_h["s2_post"], 1e-30))
+                p_ok = np.clip(2.0 * stats.t.sf(t_stat, eb_h["df_total"]), 0.0, 1.0)
+                p_k_mat[slot, ok_g] = np.where(np.isfinite(p_ok), p_ok, 1.0)
+                tested_disp[ok_g] = True
+                continue
+
+            q_lo, q_hi = float(np.min(q_c_u)), float(np.max(q_c_u))
+            q_span = q_hi - q_lo
+            is_const_x0 = (Q0_u.shape[1] == 1) and (float(np.ptp(Q0_u[:, 0])) <= 1e-10 * max(float(np.max(np.abs(Q0_u[:, 0]))), 1e-300))
+            is_two_arm = is_const_x0 and (q_span > 1e-12) and bool(np.all(np.minimum(np.abs(q_c_u - q_lo), np.abs(q_c_u - q_hi)) <= 1e-7 * q_span))
+            if is_two_arm:
+                m0 = (q_c_u <= 0.5 * (q_lo + q_hi))
+                m1 = ~m0
+                n0, n1 = int(np.sum(m0)), int(np.sum(m1))
+                if n0 >= 2 and n1 >= 2:
+                    mu0, mu1 = R_dg[m0].mean(axis=0), R_dg[m1].mean(axis=0)
+                    v0 = R_dg[m0].var(axis=0, ddof=1)
+                    v1 = R_dg[m1].var(axis=0, ddof=1)
+                    df0, df1 = float(n0 - 1), float(n1 - 1)
+                    v_pool = (df0 * v0 + df1 * v1) / (df0 + df1)
+                    eb_d = smyth_phipson_eb(v_pool, np.full(int(np.sum(ok_g)), df0 + df1), log_mean=np.log1p(Ck[:, ok_g].mean(axis=0)), robust=True)
+                    d0_eb = np.clip(eb_d["d0_vec"], 0.0, 1e4)
+                    s0_sq = eb_d["s2_prior"]
+                    v0_p = (df0 * v0 + d0_eb * s0_sq) / (df0 + d0_eb)
+                    v1_p = (df1 * v1 + d0_eb * s0_sq) / (df1 + d0_eb)
+                    se2 = v0_p / float(n0) + v1_p / float(n1)
+                    df_w = (se2 * se2) / np.maximum(
+                        (v0_p / float(n0)) ** 2 / (df0 + d0_eb) + (v1_p / float(n1)) ** 2 / (df1 + d0_eb),
+                        1e-30,
+                    )
+                    t_stat = np.abs(mu1 - mu0) / np.sqrt(np.maximum(se2, 1e-30))
+                    p_ok = np.clip(2.0 * stats.t.sf(t_stat, df_w), 0.0, 1.0)
+                    p_k_mat[slot, ok_g] = np.where(np.isfinite(p_ok), p_ok, 1.0)
+                    tested_disp[ok_g] = True
+                    continue
+
+            resid = R_dg - Q_full_u @ (Q_full_u.T @ R_dg)
+            beta_c_q = q_c_u @ R_dg
+            w_q = (q_c_u * q_c_u) / (1.0 - h_diag)
+            v_hc2 = np.sum(w_q[:, None] * (resid * resid), axis=0)
+            w_norm_q = w_q / max(float(np.sum(w_q)), 1e-30)
+            df_hc2 = min(max(1.0 / max(float(np.sum(w_norm_q * w_norm_q)) * float(Da) / float(df_res), 1e-12), 1.5), float(df_res))
+            eb_h = smyth_phipson_eb(v_hc2, np.full(int(np.sum(ok_g)), df_hc2), log_mean=np.log1p(Ck[:, ok_g].mean(axis=0)), robust=True)
+            t_stat = np.abs(beta_c_q) / np.sqrt(np.maximum(eb_h["s2_post"], 1e-30))
+            p_ok = np.clip(2.0 * stats.t.sf(t_stat, eb_h["df_total"]), 0.0, 1.0)
+            p_k_mat[slot, ok_g] = np.where(np.isfinite(p_ok), p_ok, 1.0)
+            tested_disp[ok_g] = True
+    if np.any(tested_disp):
+        p_min = np.min(p_k_mat, axis=0)
+        p_bonf = np.clip(float(n_vk) * p_min, 0.0, 1.0)
+        use_g = tested_disp & tested_mask
+        p_disp[use_g] = p_bonf[use_g]
+        if np.any(use_g):
+            from statsmodels.stats.multitest import multipletests
+            _, q_u, _, _ = multipletests(p_disp[use_g], method="fdr_bh")
+            q_disp[use_g] = q_u
+    return p_disp, q_disp

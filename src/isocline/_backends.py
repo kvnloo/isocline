@@ -114,7 +114,7 @@ def _configure_c_abi(lib):
         ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int64,
         ctypes.c_int, ctypes.c_int,
         c_vp, c_vp, c_i64p, c_i32p, c_i32p, c_dp,
-        c_dp, c_dp, c_dp, c_i64p, c_dp, c_i64p,
+        c_dp, c_dp, c_dp, c_i64p, c_dp, c_i64p, c_dp, c_dp,
     ]
     for fn_name, idx_p, dt_p in (
         ("csr_scaled_ata_block_f32_i32_c", c_i32p, c_f32p),
@@ -143,6 +143,42 @@ def _configure_c_abi(lib):
         c_dp, c_i64p, c_i64p, c_i64p, c_dp, c_dp, c_dp,
     ]
     lib.radix_argsort_f64_c.argtypes = [ctypes.c_int64, c_dp, c_i64p]
+    c_i8p = ctypes.POINTER(ctypes.c_int8)
+    if hasattr(lib, "cut_1d_em_c"):
+        lib.cut_1d_em_c.argtypes = [ctypes.c_int64, c_dp, c_dp, ctypes.c_int64, ctypes.c_int]
+        lib.cut_1d_em_c.restype = ctypes.c_int64
+    if hasattr(lib, "pair1d_eb_qda_vote_c"):
+        lib.pair1d_eb_qda_vote_c.argtypes = [
+            ctypes.c_int64, ctypes.c_int, ctypes.c_int64, ctypes.c_int,
+            c_dp, c_dp, c_dp, c_dp,
+            c_i32p, c_i32p, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+            c_i8p, c_i64p,
+        ]
+        lib.pair1d_eb_qda_vote_c.restype = None
+    for _fn_ls, _dt_ls, _it_ls in (
+        ("csr_weighted_leaf_sum_f32_i32_c", c_f32p, c_i32p),
+        ("csr_weighted_leaf_sum_f32_i64_c", c_f32p, c_i64p),
+        ("csr_weighted_leaf_sum_f64_i32_c", c_dp, c_i32p),
+        ("csr_weighted_leaf_sum_f64_i64_c", c_dp, c_i64p),
+    ):
+        if hasattr(lib, _fn_ls):
+            getattr(lib, _fn_ls).argtypes = [
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_int,
+                _dt_ls, _it_ls, c_i64p, c_i32p, c_dp, c_dp,
+            ]
+            getattr(lib, _fn_ls).restype = None
+    for _fn_dt, _dt_dt, _it_dt in (
+        ("csr_accum_disp_tile_f32_i32_c", c_f32p, c_i32p),
+        ("csr_accum_disp_tile_f32_i64_c", c_f32p, c_i64p),
+        ("csr_accum_disp_tile_f64_i32_c", c_dp, c_i32p),
+        ("csr_accum_disp_tile_f64_i64_c", c_dp, c_i64p),
+    ):
+        if hasattr(lib, _fn_dt):
+            getattr(lib, _fn_dt).argtypes = [
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_int,
+                _dt_dt, _it_dt, c_i64p, c_i32p, c_i32p, c_dp, c_u8p, c_dp, c_dp,
+            ]
+            getattr(lib, _fn_dt).restype = None
     return lib
 
 
@@ -1092,6 +1128,8 @@ def accumulate_psi_chunk(
     num_psi_out: np.ndarray,
     backend: str = "auto",
     occ_out: np.ndarray | None = None,
+    sum_y2_out: np.ndarray | None = None,
+    sum_ye_out: np.ndarray | None = None,
 ):
     """Zero-copy Pass-2 streaming psi_cell accumulator (directly into (K, G) — never allocates (K, D, G) Q or CYe!)."""
     b = resolve_backend(backend)
@@ -1115,6 +1153,8 @@ def accumulate_psi_chunk(
             C_in.ctypes.data_as(c_dp), L_in.ctypes.data_as(c_dp), S2_in.ctypes.data_as(c_dp),
             cnt_in.ctypes.data_as(c_i64p), num_psi_out.ctypes.data_as(c_dp),
             occ_out.ctypes.data_as(c_i64p) if occ_out is not None else ctypes.POINTER(ctypes.c_int64)(),
+            sum_y2_out.ctypes.data_as(c_dp) if sum_y2_out is not None else ctypes.POINTER(ctypes.c_double)(),
+            sum_ye_out.ctypes.data_as(c_dp) if sum_ye_out is not None else ctypes.POINTER(ctypes.c_double)(),
         )
         return
 
@@ -1138,6 +1178,10 @@ def accumulate_psi_chunk(
                 continue
             lam = C_in[k, d] / Ld
             num_psi_out[k] += Q_c[k, d] - 2.0 * lam * CYe_c[k, d]
+            if sum_y2_out is not None:
+                sum_y2_out[k, d] += Q_c[k, d]
+            if sum_ye_out is not None:
+                sum_ye_out[k, d] += CYe_c[k, d]
             if occ_out is not None:
                 occ_out[k] += np.rint(Occ_c[k, d]).astype(np.int64)
 
@@ -1370,3 +1414,124 @@ def cut_1d_em_cpp(x_sorted: np.ndarray, s2_sorted: np.ndarray | None, t_ward: in
     else:
         s2_ptr = ctypes.cast(0, c_dp)
     return int(lib.cut_1d_em_c(len(xs), xs.ctypes.data_as(c_dp), s2_ptr, int(t_ward), int(max_iter)))
+
+
+def pair1d_eb_qda_vote_cpp(
+    P_all: np.ndarray,
+    S2_par: np.ndarray | None,
+    S2_uk_tot: np.ndarray | None,
+    D2_sub: np.ndarray,
+    pair_a: np.ndarray,
+    pair_b: np.ndarray,
+    mu_a: np.ndarray,
+    mu_b: np.ndarray,
+    va_eff: np.ndarray,
+    vb_eff: np.ndarray,
+    voa_eff: np.ndarray,
+    vob_eff: np.ndarray,
+    active_k: np.ndarray,
+    d_perp: int,
+) -> np.ndarray | None:
+    lib = _load_cpp_lib()
+    if lib is None or not hasattr(lib, "pair1d_eb_qda_vote_c"):
+        return None
+    N, n_pairs = P_all.shape
+    K = D2_sub.shape[1]
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    c_i32p = ctypes.POINTER(ctypes.c_int32)
+    c_i8p = ctypes.POINTER(ctypes.c_int8)
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    P_c = np.ascontiguousarray(P_all, dtype=np.float64)
+    S2p_c = np.ascontiguousarray(S2_par, dtype=np.float64) if S2_par is not None else None
+    S2t_c = np.ascontiguousarray(S2_uk_tot, dtype=np.float64) if S2_uk_tot is not None else None
+    D2_c = np.ascontiguousarray(D2_sub, dtype=np.float64)
+    pa_c = np.ascontiguousarray(pair_a, dtype=np.int32)
+    pb_c = np.ascontiguousarray(pair_b, dtype=np.int32)
+    ma_c = np.ascontiguousarray(mu_a, dtype=np.float64)
+    mb_c = np.ascontiguousarray(mu_b, dtype=np.float64)
+    va_c = np.ascontiguousarray(va_eff, dtype=np.float64)
+    vb_c = np.ascontiguousarray(vb_eff, dtype=np.float64)
+    voa_c = np.ascontiguousarray(voa_eff, dtype=np.float64)
+    vob_c = np.ascontiguousarray(vob_eff, dtype=np.float64)
+    act_c = np.ascontiguousarray(active_k, dtype=np.int8)
+    s_out = np.empty(N, dtype=np.int64)
+    lib.pair1d_eb_qda_vote_c(
+        int(N), int(K), int(n_pairs), int(d_perp),
+        P_c.ctypes.data_as(c_dp),
+        S2p_c.ctypes.data_as(c_dp) if S2p_c is not None else c_dp(),
+        S2t_c.ctypes.data_as(c_dp) if S2t_c is not None else c_dp(),
+        D2_c.ctypes.data_as(c_dp),
+        pa_c.ctypes.data_as(c_i32p), pb_c.ctypes.data_as(c_i32p),
+        ma_c.ctypes.data_as(c_dp), mb_c.ctypes.data_as(c_dp),
+        va_c.ctypes.data_as(c_dp), vb_c.ctypes.data_as(c_dp),
+        voa_c.ctypes.data_as(c_dp), vob_c.ctypes.data_as(c_dp),
+        act_c.ctypes.data_as(c_i8p), s_out.ctypes.data_as(c_i64p),
+    )
+    return s_out
+
+
+def csr_weighted_leaf_sum_zero_copy_cpp(Y_csr, leaf: np.ndarray, w: np.ndarray, K: int) -> np.ndarray | None:
+    """Zero-copy OpenMP weighted per-leaf CSR gene sum (0 bytes float64 CSR upcast!)."""
+    lib = _load_cpp_lib()
+    if lib is None or Y_csr.data.dtype not in (np.float32, np.float64) or Y_csr.indices.dtype not in (np.int32, np.int64):
+        return None
+    fn_nm = f"csr_weighted_leaf_sum_{'f32' if Y_csr.data.dtype == np.float32 else 'f64'}_{'i32' if Y_csr.indices.dtype == np.int32 else 'i64'}_c"
+    if not hasattr(lib, fn_nm):
+        return None
+    N, G = Y_csr.shape
+    indptr64 = Y_csr.indptr if Y_csr.indptr.dtype == np.int64 else np.ascontiguousarray(Y_csr.indptr, dtype=np.int64)
+    leaf_c = np.ascontiguousarray(leaf, dtype=np.int32)
+    w_c = np.ascontiguousarray(w, dtype=np.float64)
+    out = np.empty((int(K), int(G)), dtype=np.float64)
+    dt_p = ctypes.POINTER(ctypes.c_float if Y_csr.data.dtype == np.float32 else ctypes.c_double)
+    it_p = ctypes.POINTER(ctypes.c_int32 if Y_csr.indices.dtype == np.int32 else ctypes.c_int64)
+    getattr(lib, fn_nm)(
+        int(N), int(G), int(K),
+        Y_csr.data.ctypes.data_as(dt_p),
+        Y_csr.indices.ctypes.data_as(it_p),
+        indptr64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        leaf_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    return out
+
+
+def csr_accum_disp_tile_zero_copy_cpp(
+    Y_csr,
+    donor_idx: np.ndarray,
+    local_k: np.ndarray,
+    ell: np.ndarray,
+    valid_kd: np.ndarray,
+    sum_y2_out: np.ndarray,
+    sum_ye_out: np.ndarray,
+) -> bool:
+    """Zero-copy donor-parallel OpenMP stratum-tiled dispersion accumulator."""
+    lib = _load_cpp_lib()
+    if lib is None or Y_csr.data.dtype not in (np.float32, np.float64) or Y_csr.indices.dtype not in (np.int32, np.int64):
+        return False
+    fn_nm = f"csr_accum_disp_tile_{'f32' if Y_csr.data.dtype == np.float32 else 'f64'}_{'i32' if Y_csr.indices.dtype == np.int32 else 'i64'}_c"
+    if not hasattr(lib, fn_nm):
+        return False
+    N, G = Y_csr.shape
+    B_k, D = valid_kd.shape
+    indptr64 = Y_csr.indptr if Y_csr.indptr.dtype == np.int64 else np.ascontiguousarray(Y_csr.indptr, dtype=np.int64)
+    d_c = np.ascontiguousarray(donor_idx, dtype=np.int32)
+    lk_c = np.ascontiguousarray(local_k, dtype=np.int32)
+    ell_c = np.ascontiguousarray(ell, dtype=np.float64)
+    vkd_c = np.ascontiguousarray(valid_kd, dtype=np.uint8)
+    dt_p = ctypes.POINTER(ctypes.c_float if Y_csr.data.dtype == np.float32 else ctypes.c_double)
+    it_p = ctypes.POINTER(ctypes.c_int32 if Y_csr.indices.dtype == np.int32 else ctypes.c_int64)
+    getattr(lib, fn_nm)(
+        int(N), int(G), int(B_k), int(D),
+        Y_csr.data.ctypes.data_as(dt_p),
+        Y_csr.indices.ctypes.data_as(it_p),
+        indptr64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        d_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        lk_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        ell_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        vkd_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        sum_y2_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        sum_ye_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    return True

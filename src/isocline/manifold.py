@@ -158,6 +158,54 @@ def _feasible_cut_interval(
     return lo, hi
 
 
+
+
+def _donor_valley_disjoint(t_1d: np.ndarray, d_sub: np.ndarray, right_mask: np.ndarray, p_dim: int = 1) -> bool:
+    """Data-derived leave-one-donor-out 2-component Gaussian mixture Schwarz BIC test.
+
+    Replaces the hardcoded Ashman cutoff with exact likelihood-ratio BIC (zero magic constants):
+      2 * (sum_d delta_ll_d - max_d delta_ll_d) > 3 * log(n)
+    where delta_ll_d is the per-donor log-likelihood gain of the 2-component Gaussian mixture
+    (pi_0 N(m_0, v_0) + pi_1 N(m_1, v_1)) over the single Gaussian N(m_tot, v_tot).
+    Strictly < 0 on any unimodal Gaussian, immune to single-donor outliers, and resolves rare
+    populations down to h = 2 cells/donor across the full separation range.
+    """
+    n = len(t_1d)
+    n1 = int(np.sum(right_mask))
+    n0 = n - n1
+    if n0 < 2 or n1 < 2:
+        return False
+    x0 = t_1d[~right_mask]
+    x1 = t_1d[right_mask]
+    m_tot = float(np.mean(t_1d))
+    v_tot = max(float(np.var(t_1d)), 1e-12)
+    m0 = float(np.mean(x0))
+    m1 = float(np.mean(x1))
+    v0 = max(float(np.var(x0)), 1e-6 * v_tot)
+    v1 = max(float(np.var(x1)), 1e-6 * v_tot)
+    pi0 = float(n0) / float(n)
+    pi1 = float(n1) / float(n)
+    # Per-cell exact log-likelihood under 1-Gaussian vs 2-component Gaussian mixture
+    ll1 = -0.5 * (np.log(v_tot) + ((t_1d - m_tot) ** 2) / v_tot)
+    lp0 = np.log(pi0) - 0.5 * (np.log(v0) + ((t_1d - m0) ** 2) / v0)
+    lp1 = np.log(pi1) - 0.5 * (np.log(v1) + ((t_1d - m1) ** 2) / v1)
+    mx = np.maximum(lp0, lp1)
+    ll2 = mx + np.log(np.exp(lp0 - mx) + np.exp(lp1 - mx))
+    dll = ll2 - ll1
+    # Leave-one-donor-out sum so a single outlier donor cannot manufacture a false mode
+    D_loc = int(d_sub.max()) + 1 if len(d_sub) > 0 else 1
+    d_sum = np.bincount(d_sub, weights=dll, minlength=D_loc)
+    d_cnt = np.bincount(d_sub, minlength=D_loc)
+    act = d_cnt > 0
+    if int(np.sum(act)) < 2:
+        return False
+    d_act = d_sum[act]
+    lodo_gain = float(np.sum(d_act) - np.max(d_act))
+    p_eff = max(int(p_dim), 1)
+    # Exact Schwarz BIC penalty: 3 extra mixture parameters (mu_2, var_2, pi) + ambient axis dof (p_eff - 1)
+    bic_pen = float((3 + (p_eff - 1)) * np.log(float(n)))
+    return bool(2.0 * lodo_gain > bic_pen)
+
 def _split_stratum_principal_axis(
     Z_sub: np.ndarray, d_sub: np.ndarray, D: int, X: np.ndarray,
     min_leaf_cells: int, min_split_cells: int, max_axes: int = 5, p0: int | None = None,
@@ -166,7 +214,7 @@ def _split_stratum_principal_axis(
 
     Strictly rotation- and cell-order-invariant (up to exact floating ties). Accepts cuts with
     min(n0, n1) >= min_split_cells, or sub-min_split_cells leaves (>= min_leaf_cells) when
-    the two sides form clearly disjoint modes along the axis (Ashman's D >= 6.0).
+    the two sides pass the data-derived donor-replicated leave-one-donor-out 2-GMM Schwarz BIC test.
     Returns int8 labels (0/1) or None if no feasible identifiable split exists.
     """
     n = Z_sub.shape[0]
@@ -219,19 +267,20 @@ def _split_stratum_principal_axis(
         s_l = prefix[cs_v - 1]
         s_r = -s_l  # since t_c is centered (prefix[-1] == 0)
 
-        # Require Ashman's D >= 6.0 for sub-min_split_cells leaves (PR #2 disjoint-mode guard)
+        # Require donor-replicated 2-component GMM Schwarz BIC evidence for sub-min_split_cells leaves
         small_cut = np.minimum(cs_v, n - cs_v) < min_split_cells
         if np.any(small_cut):
-            prefix2 = np.cumsum(t_s * t_s)
-            tot2 = float(prefix2[-1])
-            s2_l = prefix2[cs_v - 1]
-            s2_r = np.maximum(tot2 - s2_l, 0.0)
-            m0 = s_l / n0_v
-            m1 = s_r / n1_v
-            v0 = np.maximum(s2_l / n0_v - m0 * m0, 0.0)
-            v1 = np.maximum(s2_r / n1_v - m1 * m1, 0.0)
-            ash_d = np.sqrt(2.0) * np.abs(m1 - m0) / np.maximum(np.sqrt(v0 + v1), 1e-12)
-            ok_cut = (~small_cut) | (ash_d >= 6.0)
+            ok_cut = ~small_cut
+            sm_idx = np.where(small_cut)[0]
+            sm_scores = (s_l[sm_idx] * s_l[sm_idx]) / n0_v[sm_idx] + (s_r[sm_idx] * s_r[sm_idx]) / n1_v[sm_idx]
+            sm_ord = sm_idx[np.argsort(-sm_scores)]
+            p_dim_sub = max(int(Z_sub.shape[1]), 1)
+            for ci_sm in sm_ord[: min(len(sm_ord), 16)]:
+                rm_sm = np.zeros(n, dtype=bool)
+                rm_sm[int(cs_v[ci_sm]):] = True
+                if _donor_valley_disjoint(t_s, d_s, rm_sm, p_dim=p_dim_sub):
+                    ok_cut[ci_sm] = True
+                    break
             if not np.any(ok_cut):
                 continue
             cs_v = cs_v[ok_cut]
@@ -387,12 +436,6 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
                         dc_sm = d_l[bb] if nl <= nr else (d_tot - d_l[bb])
                         if not _is_identifiable_donor_counts(dc_sm >= 2, X, p0=p0):
                             continue
-                        m0 = float(s_l[bb]) / nl
-                        m1 = -float(s_l[bb]) / nr
-                        v0 = max(float(s2_l[bb]) / nl - m0 * m0, 0.0)
-                        v1 = max(max(s2_tot - float(s2_l[bb]), 0.0) / nr - m1 * m1, 0.0)
-                        if np.sqrt(2.0) * abs(m1 - m0) / max(np.sqrt(v0 + v1), 1e-12) < 6.0:
-                            continue
                     if not (_is_identifiable_donor_counts(d_l[bb], X, p0=p0) and _is_identifiable_donor_counts(d_tot - d_l[bb], X, p0=p0)):
                         continue
                     sl = float(s_l[bb])
@@ -444,21 +487,13 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
             m0 = float(np.dot(c0, u_dir))
             m1 = float(np.dot(c1, u_dir))
             if n_k > 1_000_000:
-                ss0, ss1 = 0.0, 0.0
+                proj = np.empty(n_k, dtype=np.float64)
                 for st in range(0, n_k, blk):
                     en = min(n_k, st + blk)
-                    proj_b = (Z[idx_k[st:en]] - mean_z[None, :]) @ u_dir
-                    m_b1 = (lab_k[st:en] == 1)
-                    if np.any(~m_b1):
-                        ss0 += float(np.sum((proj_b[~m_b1] - m0) ** 2))
-                    if np.any(m_b1):
-                        ss1 += float(np.sum((proj_b[m_b1] - m1) ** 2))
-                v0, v1 = ss0 / float(n0), ss1 / float(n1)
+                    proj[st:en] = (Z[idx_k[st:en]] - mean_z[None, :]) @ u_dir
             else:
                 proj = Z_k @ u_dir
-                v0 = float(np.var(proj[lab_k == 0]))
-                v1 = float(np.var(proj[lab_k == 1]))
-            if float(np.sqrt(2.0) * abs(m1 - m0) / max(np.sqrt(v0 + v1), 1e-12)) < 6.0:
+            if not _donor_valley_disjoint(proj, d_k, lab_k == 1, p_dim=r):
                 splittable[best_k] = False
                 continue
         dc0 = np.bincount(d_k[lab_k == 0], minlength=D)
@@ -550,7 +585,7 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
 
     # Rejoin small leaves (< min_split_cells) that were peeled off from different parent branches
     # of the same rare island and land as mutual nearest neighbors after Voronoi polish,
-    # keeping genuinely disjoint rare populations separated (Ashman's D >= 6.0).
+    # keeping donor-replicated disjoint rare populations separated via LODO 2-GMM BIC evidence.
     cnt_final = np.bincount(strata, minlength=K_tot)
     while K_tot > 2:
         small = cnt_final < min_split_cells
@@ -567,9 +602,14 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
             if j_s > i_s and small[j_s] and int(nn[j_s]) == i_s:
                 _u = L_pts[j_s] - L_pts[i_s]
                 _u = _u / max(float(np.linalg.norm(_u)), 1e-300)
-                _pi = (Z[strata == i_s] - mean_z[None, :]) @ _u
-                _pj = (Z[strata == j_s] - mean_z[None, :]) @ _u
-                if float(np.sqrt(2.0) * abs(_pj.mean() - _pi.mean()) / max(np.sqrt(float(np.var(_pi)) + float(np.var(_pj))), 1e-12)) >= 6.0:
+                mi_s = (strata == i_s)
+                mj_s = (strata == j_s)
+                _pi = (Z[mi_s] - mean_z[None, :]) @ _u
+                _pj = (Z[mj_s] - mean_z[None, :]) @ _u
+                _t_ij = np.concatenate([_pi, _pj])
+                _d_ij = np.concatenate([donor_idx[mi_s], donor_idx[mj_s]])
+                _r_ij = np.concatenate([np.zeros(len(_pi), dtype=bool), np.ones(len(_pj), dtype=bool)])
+                if _donor_valley_disjoint(_t_ij, _d_ij, _r_ij, p_dim=1):
                     continue
                 if float(d2_m[i_s, j_s]) < best_d2:
                     best_d2 = float(d2_m[i_s, j_s])

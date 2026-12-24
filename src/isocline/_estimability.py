@@ -343,6 +343,127 @@ def _within_block_exact_center(R: np.ndarray, b_inv: np.ndarray, B_act: int) -> 
     return R - (sums / m_b[:, None])[b_inv]
 
 
+def _within_block_center_design(M_in: np.ndarray, b_inv: np.ndarray, B_act: int) -> np.ndarray:
+    """Within-block center design columns while zeroing per-block floating-point rounding noise.
+
+    Treats a column as constant within block `b` when its within-block span is at most
+    `64 * eps * max(col_scale, max(|Mb|))` (secondary rounding guard for moderate-offset columns;
+    for high-mean/low-spread covariates like body temperature or decimal year, pass uncentered
+    metadata and apply `scale(x)` or `center(x)` in the formula so `_snap_block_constant_metadata`
+    removes aggregation noise before centering).
+    """
+    M = np.asarray(M_in, dtype=np.float64)
+    M_out = np.zeros_like(M, dtype=np.float64)
+    if M.size == 0 or M.shape[1] == 0:
+        return M_out
+    tol_mul = 64.0 * float(np.finfo(np.float64).eps)
+    col_scale = np.max(np.abs(M), axis=0)
+    for bi in range(B_act):
+        mb = (b_inv == bi)
+        if np.any(mb):
+            Mb = M[mb]
+            span = np.max(Mb, axis=0) - np.min(Mb, axis=0)
+            scale = np.maximum(np.max(np.abs(Mb), axis=0), col_scale)
+            nc_b = span > (tol_mul * scale)
+            if np.any(nc_b):
+                M_out[np.ix_(mb, nc_b)] = Mb[:, nc_b] - Mb[:, nc_b].mean(axis=0, keepdims=True)
+    return M_out
+
+
+def _is_float64_like_dtype(dt) -> bool:
+    """Return True iff `dt` is a 64-bit IEEE float dtype (NumPy, nullable Float64, Arrow double, or Sparse float64).
+
+    Intentionally excludes float16/float32 (where a few ULPs can span real biological or date increments).
+    """
+    import pandas as pd
+    if isinstance(dt, pd.SparseDtype):
+        dt = dt.subtype
+    pa_dt = getattr(dt, "pyarrow_dtype", None)
+    if pa_dt is not None:
+        return str(pa_dt) in ("double", "float64")
+    if isinstance(dt, pd.api.extensions.ExtensionDtype):
+        np_dt = getattr(dt, "numpy_dtype", None)
+        if np_dt is None:
+            return False
+        dt = np_dt
+    try:
+        np_dt = np.dtype(dt)
+    except (TypeError, ValueError):
+        return False
+    return bool(np.issubdtype(np_dt, np.floating) and np_dt.itemsize >= 8)
+
+
+def _snap_block_constant_metadata(
+    meta_df,
+    block_id: np.ndarray | None,
+    exclude_cols: set[str] | None = None,
+    formula: str | None = None,
+):
+    """Snap 64-bit float metadata blocks that are constant up to IEEE-754 aggregation rounding noise.
+
+    Runs strictly before formula evaluation (`patsy.dmatrix`) so transforms such as `scale(x)`,
+    `center(x)`, or splines on high-mean/low-spread covariates (e.g. body temperature or decimal year
+    aggregated via `groupby("sample").mean()` or running sums) do not amplify rounding noise into
+    spurious within-block variance. Operates per block using strictly per-block magnitude scaling
+    (`4096 * eps_f64 * max(|v_b|)`), ignores low-precision float16/float32 and non-formula columns,
+    handles nullable/Arrow/Sparse/duplicate columns cleanly, and leaves exact metadata bit-identical.
+    """
+    if block_id is None or len(meta_df) == 0:
+        return meta_df
+    import pandas as pd
+    _, inv_b = np.unique(block_id, return_inverse=True)
+    B_act = int(inv_b.max()) + 1
+    if B_act >= len(meta_df):
+        return meta_df
+    excl = set(exclude_cols) if exclude_cols else set()
+    if not meta_df.columns.is_unique:
+        excl.update(meta_df.columns[meta_df.columns.duplicated()].tolist())
+    formula_str = formula if isinstance(formula, str) else None
+    tol_mul = 4096.0 * float(np.finfo(np.float64).eps)
+    out = None
+    for j in range(meta_df.shape[1]):
+        col = meta_df.columns[j]
+        if col in excl:
+            continue
+        if formula_str is not None and str(col) not in formula_str:
+            continue
+        ser = meta_df.iloc[:, j]
+        dt = ser.dtype
+        if not _is_float64_like_dtype(dt):
+            continue
+        vals = ser.to_numpy(dtype=np.float64, na_value=np.nan)
+        if vals.size == 0:
+            continue
+        snapped = None
+        for bi in range(B_act):
+            mb = (inv_b == bi)
+            if int(np.sum(mb)) < 2:
+                continue
+            vb = vals[mb]
+            if not bool(np.all(np.isfinite(vb))):
+                continue
+            b_span = float(np.max(vb) - np.min(vb))
+            if b_span == 0.0:
+                continue
+            b_scale = float(np.max(np.abs(vb)))
+            if b_span <= tol_mul * b_scale:
+                if snapped is None:
+                    snapped = vals.copy()
+                snapped[mb] = float(np.median(vb))
+        if snapped is not None:
+            if out is None:
+                out = meta_df.copy()
+            try:
+                if isinstance(dt, pd.SparseDtype):
+                    new_col = pd.arrays.SparseArray(snapped, dtype=dt)
+                else:
+                    new_col = pd.Series(snapped, index=meta_df.index, dtype=dt)
+            except (TypeError, ValueError):
+                new_col = pd.Series(snapped, index=meta_df.index, dtype=np.float64)
+            out.isetitem(j, new_col)
+    return meta_df if out is None else out
+
+
 def _within_block_exact_center_frac(R_frac: list[list[Fraction]], b_inv: np.ndarray, B_act: int) -> list[list[Fraction]]:
     """Exact rational within-block centering: row i in block b -> R[i] - (sum_{j in b} R[j]) / m_b."""
     n = len(R_frac)
@@ -380,10 +501,7 @@ def _detect_fixed_schur_mode(R: np.ndarray, A: np.ndarray, b_inv: np.ndarray, B_
     if not np.any(nz):
         return False
     m_b = np.bincount(b_inv, minlength=B_act).astype(np.float64)
-    R_bc = R.copy()
-    sums = np.zeros((B_act, p_a), dtype=np.float64)
-    np.add.at(sums, b_inv, R)
-    R_bc = R - (sums / np.maximum(m_b[:, None], 1.0))[b_inv]
+    R_bc = _within_block_center_design(R, b_inv, B_act)
     # Check within-block estimability via exact split of A
     C0_f, C1_f, _, _ = _exact_split_L(A)
     N_bc = R_bc @ C0_f if C0_f.shape[1] > 0 else np.empty((n, 0), dtype=np.float64)
@@ -411,13 +529,12 @@ def _detect_fixed_schur_mode(R: np.ndarray, A: np.ndarray, b_inv: np.ndarray, B_
     else:
         r0_eff = 0
         W_orth = W_bc
-    # Column-normalized rank check for W_orth (scale-invariant at [1e12, 1e-12]!)
-    W_orig = R @ C1_f
-    cmax_w = np.max(np.abs(W_orig), axis=0)
-    if np.any(cmax_w <= 0.0):
+    # Column-normalized rank check for W_orth using POST-centering scale cmax_w_bc (invariant to +/-2^39 block offsets!)
+    cmax_w_bc = np.max(np.abs(W_bc), axis=0)
+    if np.any(cmax_w_bc <= 0.0):
         return False
-    sw = np.linalg.svd(W_orth / cmax_w[None, :], compute_uv=False)
-    w_scale = max(float(np.linalg.norm(W_orig / cmax_w[None, :], ord=2)), 1e-300)
+    sw = np.linalg.svd(W_orth / cmax_w_bc[None, :], compute_uv=False)
+    w_scale = max(float(np.linalg.norm(W_bc / cmax_w_bc[None, :], ord=2)), 1e-300)
     r1_orth = int(np.sum(sw > 1e-8 * w_scale))
     return bool(r1_orth == q and (n - B_act - r0_eff - q) >= 1)
 
@@ -488,8 +605,8 @@ def resolve_stratum_design(
     if require_replication and n_units <= (1 if use_fixed_schur else q):
         return _fail("insufficient_independent_units", route="residual")
 
-    # Matrix used for support certification: exact within-block centered for fixed_schur, else raw R
-    R_chk = _within_block_exact_center(R, units, n_units) if use_fixed_schur else R
+    # Matrix used for support certification: rounding-safe within-block centered for fixed_schur, else raw R
+    R_chk = _within_block_center_design(R, units, n_units) if use_fixed_schur else R
     # Drop identically-zero columns of R_chk (e.g. block-constant covariates under fixed_schur!)
     act_chk = np.any(R_chk != 0.0, axis=0)
     if bool(np.any(A[:, ~act_chk] != 0.0)):

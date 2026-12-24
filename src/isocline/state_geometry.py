@@ -8,6 +8,7 @@ All geometric steps use only (X, donor_idx) and are invariant to:
   - sign flips (-Z) and contrast/arm relabeling (arm-blind a = 0).
 """
 from __future__ import annotations
+import math
 import numpy as np
 from scipy import optimize, sparse as sp
 from scipy.sparse.linalg import LinearOperator, eigsh
@@ -280,7 +281,7 @@ def pooled_hollow_chart(Y, donor_idx: np.ndarray, D: int, chunk_size: int = 50_0
                 cur_dim += b_step
                 Q_all = Q_buf[:, :cur_dim]
                 HQ_all = HQ_buf[:, :cur_dim]
-                # 2-pass DGKS full reorthogonalization against Q_all (machine precision < 1e-15!)
+                # 2-pass DGKS full reorthogonalization against Q_all (machine precision < 1e-15)
                 R_orth = W - Q_all @ (Q_all.T @ W)
                 R_orth = R_orth - Q_all @ (Q_all.T @ R_orth)
                 Q_next, R_next = np.linalg.qr(R_orth, mode="reduced")
@@ -1124,124 +1125,330 @@ def _pair1d_eb_leaf_assign(
     s_init: np.ndarray,
     d: np.ndarray,
     shot_ctx: tuple | None = None,
+    neff_group: np.ndarray | None = None,
 ) -> np.ndarray:
-    """One-step GL(p)- & shift-invariant 1D pairwise-axis shot-noise-debiased Bayes assignment.
-
-    Along each centroid-connecting axis u_ab in pooled-within-leaf whitened space, subtracts
-    exact conditional Poisson shot-noise variance s2_shot_i(u_ab), shrinks per-leaf biological
-    variance toward pair-pooled variance via exact Kish-donor Bartlett BIC posterior weight
-    (zero magic constants), and assigns each cell to the soft-margin Condorcet winner.
-    """
+    """GL(p)- & O(p)-invariant 1-pass shot-debiased centroid-span Kish-Bartlett EB-QDA leaf assignment."""
     K = int(s_init.max()) + 1
     if K <= 1 or Y.shape[1] == 0:
         return s_init.copy()
+    N, p = Y.shape
     w = np.asarray(L, dtype=np.float64)
     w = np.where(w > 0.0, w, 1.0)
-    n, p = Y.shape
     W_tot = float(np.sum(w))
     y_center = np.average(Y, axis=0, weights=w)
     Yc = Y - y_center[None, :]
-    mu = np.zeros((K, p), dtype=np.float64)
-    active_k: list[int] = []
-    W_list: list[float] = []
+    mu_init = np.zeros((K, p), dtype=np.float64)
+    n_act0 = 0
     for k in range(K):
         mk = (s_init == k)
         if np.any(mk):
-            mu[k] = np.average(Yc[mk], axis=0, weights=w[mk])
-            active_k.append(k)
-            W_list.append(float(np.sum(w[mk])))
-    M_k = len(active_k)
-    if M_k < 2:
+            mu_init[k] = np.average(Yc[mk], axis=0, weights=w[mk])
+            n_act0 += 1
+    if n_act0 < 2:
         return s_init.copy()
-    R = Yc - mu[s_init]
-    Sw = (R.T * (w / max(W_tot, 1e-30))) @ R
+
+    # Exact GL(p)-invariant pooled-within-leaf whitener
+    R0 = Yc - mu_init[s_init]
+    Sw = (R0.T * (w / max(W_tot, 1e-30))) @ R0
     Sw = 0.5 * (Sw + Sw.T)
     ev, V = np.linalg.eigh(Sw)
     ev_max = float(ev.max()) if len(ev) > 0 else 0.0
     if ev_max <= 0.0:
         return s_init.copy()
-    keep = ev > ev_max * float(np.finfo(float).eps) * max(n, p)
+    keep = ev > ev_max * float(np.finfo(float).eps) * max(N, p)
     if not np.any(keep):
         return s_init.copy()
     W_wh = V[:, keep] / np.sqrt(ev[keep])[None, :]
-    Yw = Yc @ W_wh
-    cw = mu[active_k] @ W_wh
+    Z_or = Yc @ W_wh  # (N, p_wh)
+    p_wh = Z_or.shape[1]
 
-    pairs: list[tuple[int, int, float]] = []
-    u_wh_list: list[np.ndarray] = []
-    U_yo_cols: list[np.ndarray] = []
-    for a in range(M_k):
-        for b in range(a + 1, M_k):
-            diff = cw[b] - cw[a]
-            dn = float(np.linalg.norm(diff))
-            if dn <= 1e-12:
-                continue
-            u_wh = diff / dn
-            pairs.append((a, b, dn))
-            u_wh_list.append(u_wh)
-            U_yo_cols.append(W_wh @ u_wh)
-    if not pairs:
-        return s_init.copy()
-
-    masks = [s_init == k for k in active_k]
     d_arr = np.asarray(d, dtype=np.int64)
-    D_tot = int(np.max(d_arr)) + 1 if len(d_arr) == n else 0
-    neff_k: list[float] = []
-    for mk in masks:
-        if D_tot > 0:
-            wd = np.bincount(d_arr[mk], weights=w[mk], minlength=D_tot)
-            s1 = float(np.sum(wd))
-            s2 = float(np.sum(wd * wd))
-            neff_k.append(max((s1 * s1) / max(s2, 1e-30), 1.0))
-        else:
-            neff_k.append(1.0)
+    g_arr = np.asarray(neff_group, dtype=np.int64) if neff_group is not None else d_arr
+    D_g = int(g_arr.max()) + 1 if len(g_arr) > 0 else 1
 
-    # Stream pairwise shot-noise variance in 32-pair tiles so peak RAM stays O(32 * N) instead of O(K^2 * N)!
-    loss = np.zeros((n, M_k), dtype=np.float64)
-    n_pairs = len(pairs)
-    pair_tile = 32
-    for p_start in range(0, n_pairs, pair_tile):
-        p_end = min(n_pairs, p_start + pair_tile)
-        if shot_ctx is not None:
-            Y_raw, V_sc, Q_or, L_cell = shot_ctx
-            S2_blk = _exact_shot_var_batch(Y_raw, V_sc, Q_or, L_cell, None, np.column_stack(U_yo_cols[p_start:p_end]), n)
-        else:
-            S2_blk = np.zeros((n, p_end - p_start), dtype=np.float64)
-        for loc_idx, pi_idx in enumerate(range(p_start, p_end)):
-            a, b, dn = pairs[pi_idx]
-            u_wh = u_wh_list[pi_idx]
-            x = Yw @ u_wh
-            ma = float(np.dot(cw[a], u_wh))
-            mb = float(np.dot(cw[b], u_wh))
-            s2_i = S2_blk[:, loc_idx]
-            eps_v = max((dn * dn) / float(n * n), 1e-12)
-            m_a, m_b = masks[a], masks[b]
-            wa, wb = w[m_a], w[m_b]
-            va_obs = float(np.average((x[m_a] - ma) ** 2, weights=wa))
-            vb_obs = float(np.average((x[m_b] - mb) ** 2, weights=wb))
-            sa_sh = float(np.average(s2_i[m_a], weights=wa))
-            sb_sh = float(np.average(s2_i[m_b], weights=wb))
-            va_b = max(va_obs - sa_sh, eps_v)
-            vb_b = max(vb_obs - sb_sh, eps_v)
-            vp_b = max((W_list[a] * va_b + W_list[b] * vb_b) / max(W_list[a] + W_list[b], 1e-30), eps_v)
-            ne_a, ne_b = neff_k[a], neff_k[b]
-            lrt = max(ne_a * float(np.log(vp_b / va_b)) + ne_b * float(np.log(vp_b / vb_b)), 0.0)
-            pen = float(np.log(max(ne_a + ne_b, 2.0)))
-            eta = 0.5 * (lrt - pen)
-            w_het = 1.0 / (1.0 + float(np.exp(-max(min(eta, 40.0), -40.0))))
-            va_s = float(np.exp((1.0 - w_het) * np.log(vp_b) + w_het * np.log(va_b)))
-            vb_s = float(np.exp((1.0 - w_het) * np.log(vp_b) + w_het * np.log(vb_b)))
-            v_ia = va_s + s2_i
-            v_ib = vb_s + s2_i
-            g_ab = -0.5 * (np.log(v_ib / v_ia) + ((x - mb) ** 2) / v_ib - ((x - ma) ** 2) / v_ia)
-            loss[:, a] += np.maximum(g_ab, 0.0)
-            loss[:, b] += np.maximum(-g_ab, 0.0)
-        del S2_blk
+    use_shot = (shot_ctx is not None and shot_ctx[0] is not None and shot_ctx[1] is not None)
+    if use_shot:
+        Y_raw_c, V_sc_c, Q_or_c, L_ctx_c = shot_ctx
 
-    s_out = np.asarray(active_k, dtype=np.int64)[np.argmin(loss, axis=1)]
-    _, s_out = np.unique(s_out, return_inverse=True)
-    return s_out.astype(np.int64)
+    def _shot_proj_batch(U_wh_mat: np.ndarray) -> np.ndarray:
+        """Exact conditional Poisson shot-noise variance along columns of U_wh_mat (p_wh x m)."""
+        if not use_shot:
+            return np.zeros((N, U_wh_mat.shape[1]), dtype=np.float64)
+        U_y = W_wh @ U_wh_mat  # (p, m) in Y (= Q_or) coordinates
+        return np.maximum(_exact_shot_var_batch(Y_raw_c, V_sc_c, Q_or_c, L_ctx_c, None, U_y, N), 0.0)
 
+    def _kish_neff_by_group(mask: np.ndarray) -> float:
+        wm = w[mask]
+        tot = float(np.sum(wm))
+        if tot <= 0.0:
+            return 0.0
+        dg = np.bincount(g_arr[mask], weights=wm, minlength=D_g)
+        dg = dg[dg > 0.0]
+        s2 = float(np.sum(dg * dg))
+        return (tot * tot) / max(s2, 1e-30)
+
+    s_cur = s_init.copy()
+    for _em in range(1):
+        mu_k = np.zeros((K, p_wh), dtype=np.float64)
+        neff_k = np.zeros(K, dtype=np.float64)
+        wk_tot = np.zeros(K, dtype=np.float64)
+        for k in range(K):
+            mk = (s_cur == k)
+            if not np.any(mk):
+                continue
+            wk = w[mk]
+            wt = float(np.sum(wk))
+            wk_tot[k] = wt
+            mu_k[k] = (wk @ Z_or[mk]) / max(wt, 1e-30)
+            neff_k[k] = _kish_neff_by_group(mk)
+
+        active = np.where(wk_tot > 0.0)[0]
+        if len(active) < 2:
+            break
+        mu_bar = (wk_tot[active] @ mu_k[active]) / float(np.sum(wk_tot[active]))
+        C_cent = mu_k[active] - mu_bar[None, :]
+        _, svals, Vt = np.linalg.svd(C_cent, full_matrices=False)
+        smax = float(svals[0]) if len(svals) > 0 else 0.0
+        d_K = int(np.sum(svals > 1e-10 * max(smax, 1e-12)))
+        if d_K < 1:
+            break
+        U_K = Vt[:d_K].T  # (p_wh, d_K)
+        Z_sub = Z_or @ U_K
+        mu_sub = mu_k @ U_K
+        s2_uk_tot = np.sum(_shot_proj_batch(U_K), axis=1) if use_shot else np.zeros(N, dtype=np.float64)
+        d_perp = d_K - 1
+
+        pairs = []
+        u_sub_list = []
+        for ii in range(len(active)):
+            a = int(active[ii])
+            for jj in range(ii + 1, len(active)):
+                b = int(active[jj])
+                diff = mu_sub[b] - mu_sub[a]
+                dn = float(np.linalg.norm(diff))
+                if dn <= 1e-12:
+                    continue
+                pairs.append((a, b))
+                u_sub_list.append(diff / dn)
+        if not pairs:
+            break
+
+        eps_v = 1e-6
+        # Compute (N, K) squared Euclidean distance ONCE in O(N*K) BLAS (eliminates 2*n_pairs (N, d_K) temp arrays!)
+        z_norm2 = np.sum(Z_sub * Z_sub, axis=1, keepdims=True)
+        m_norm2 = np.sum(mu_sub * mu_sub, axis=1)[None, :]
+        d2_sub = np.maximum(z_norm2 + m_norm2 - 2.0 * (Z_sub @ mu_sub.T), 0.0)
+        d2_sub[:, wk_tot <= 0.0] = np.inf
+
+        # Precompute per-leaf cell indices ONCE (avoids 2*n_pairs full-N boolean scans!)
+        leaf_idx = [np.flatnonzero(s_cur == k) for k in range(K)]
+        leaf_w = [w[idx] for idx in leaf_idx]
+        leaf_d2_sum = [float(np.average(d2_sub[idx, k], weights=lw)) if len(idx) > 0 else 0.0 for k, (idx, lw) in enumerate(zip(leaf_idx, leaf_w))]
+        leaf_s2uk_avg = [float(np.average(s2_uk_tot[idx], weights=lw)) if (use_shot and len(idx) > 0) else 0.0 for idx, lw in zip(leaf_idx, leaf_w)]
+
+        n_pairs = len(pairs)
+        U_sub_all = np.column_stack(u_sub_list)  # (d_K, n_pairs)
+
+        # Exact O(N * d_K^2) per-leaf covariance avoids allocating (N, n_pairs) P_all / S2_par_all!
+        cov_leaf = np.zeros((K, d_K, d_K), dtype=np.float64)
+        for k in active:
+            ik, lw = leaf_idx[k], leaf_w[k]
+            if len(ik) > 0:
+                Rk = Z_sub[ik] - mu_sub[k][None, :]
+                cov_leaf[k] = (Rk.T * (lw / max(float(np.sum(lw)), 1e-30))) @ Rk
+
+        # Exact O(K * G) weighted leaf shot profile + bounded pair-block A2 (<= 32 MB peak!)
+        U_y_pairs = None
+        A2_pairs = None
+        s2p_leaf_pairs = None
+        is_csr_raw = use_shot and (sp.isspmatrix_csr(Y_raw_c) or isinstance(Y_raw_c, sp.csr_array))
+        has_shot_raw = use_shot and Y_raw_c is not None and V_sc_c is not None and Q_or_c is not None and L_ctx_c is not None and len(L_ctx_c) == N
+        if has_shot_raw:
+            U_y_pairs = W_wh @ (U_K @ U_sub_all)  # (p, n_pairs)
+            L_safe_all = np.maximum(np.asarray(L_ctx_c, dtype=np.float64), 1.0)
+            w_invL2 = w / (L_safe_all * L_safe_all)
+            G_raw = Y_raw_c.shape[1]
+            if is_csr_raw:
+                from ._backends import csr_weighted_leaf_sum_zero_copy_cpp
+                y_shot_leaf = csr_weighted_leaf_sum_zero_copy_cpp(Y_raw_c, s_cur, w_invL2, K)
+                if y_shot_leaf is None:
+                    y_shot_leaf = np.zeros((K, G_raw), dtype=np.float64)
+                    from .math_core import iter_row_chunks
+                    for r0, r1, Y_blk in iter_row_chunks(Y_raw_c, chunk_size=32_768):
+                        s_blk = s_cur[r0:r1]; wb_l2 = w_invL2[r0:r1]; valid_b = (s_blk >= 0) & (s_blk < K)
+                        if not np.any(valid_b): continue
+                        M_k = sp.csr_matrix((wb_l2[valid_b], (s_blk[valid_b], np.flatnonzero(valid_b))), shape=(K, r1 - r0))
+                        prod = M_k @ Y_blk
+                        y_shot_leaf += prod.toarray() if sp.issparse(prod) else np.asarray(prod, dtype=np.float64)
+            else:
+                y_shot_leaf = np.zeros((K, G_raw), dtype=np.float64)
+                from .math_core import iter_row_chunks
+                for r0, r1, Y_blk in iter_row_chunks(Y_raw_c, chunk_size=32_768):
+                    s_blk = s_cur[r0:r1]
+                    wb_l2 = w_invL2[r0:r1]
+                    valid_b = (s_blk >= 0) & (s_blk < K)
+                    if not np.any(valid_b):
+                        continue
+                    M_k = sp.csr_matrix((wb_l2[valid_b], (s_blk[valid_b], np.flatnonzero(valid_b))), shape=(K, r1 - r0))
+                    prod = M_k @ Y_blk
+                    y_shot_leaf += prod.toarray() if sp.issparse(prod) else np.asarray(prod, dtype=np.float64)
+            for k in active:
+                y_shot_leaf[k] /= max(float(wk_tot[k]), 1e-30)
+
+            # Bounded pair-block A2 computation (in-place **= 2 -> ZERO simultaneous 2x copy!)
+            if G_raw * n_pairs <= 16_000_000:
+                A2_pairs = V_sc_c @ (Q_or_c @ U_y_pairs)
+                A2_pairs **= 2
+                s2p_leaf_pairs = np.maximum(y_shot_leaf @ A2_pairs, 0.0)
+            else:
+                p_blk_sz = max(16, min(512, 16_000_000 // max(G_raw, 1)))
+                s2p_leaf_pairs = np.empty((K, n_pairs), dtype=np.float64)
+                for q0 in range(0, n_pairs, p_blk_sz):
+                    q1 = min(q0 + p_blk_sz, n_pairs)
+                    A_pb = V_sc_c @ (Q_or_c @ U_y_pairs[:, q0:q1])
+                    A_pb **= 2
+                    s2p_leaf_pairs[:, q0:q1] = np.maximum(y_shot_leaf @ A_pb, 0.0)
+                    del A_pb
+            del y_shot_leaf
+
+        pa_arr = np.empty(n_pairs, dtype=np.int32)
+        pb_arr = np.empty(n_pairs, dtype=np.int32)
+        ma_arr = np.empty(n_pairs, dtype=np.float64)
+        mb_arr = np.empty(n_pairs, dtype=np.float64)
+        va_arr = np.empty(n_pairs, dtype=np.float64)
+        vb_arr = np.empty(n_pairs, dtype=np.float64)
+        voa_arr = np.empty(n_pairs, dtype=np.float64)
+        vob_arr = np.empty(n_pairs, dtype=np.float64)
+
+        for qi, (a, b) in enumerate(pairs):
+            uq = u_sub_list[qi]
+            mu_a = float(np.dot(mu_sub[a], uq))
+            mu_b = float(np.dot(mu_sub[b], uq))
+            va_tot = max(float(uq @ (cov_leaf[a] @ uq)), 0.0)
+            vb_tot = max(float(uq @ (cov_leaf[b] @ uq)), 0.0)
+            s2p_a = float(s2p_leaf_pairs[a, qi]) if s2p_leaf_pairs is not None else 0.0
+            s2p_b = float(s2p_leaf_pairs[b, qi]) if s2p_leaf_pairs is not None else 0.0
+            va_bio = max(va_tot - s2p_a, eps_v)
+            vb_bio = max(vb_tot - s2p_b, eps_v)
+            na, nb = max(neff_k[a] - 1.0, 0.5), max(neff_k[b] - 1.0, 0.5)
+            vp_bio = (na * va_bio + nb * vb_bio) / (na + nb)
+            B_par = max((na + nb) * math.log(max(vp_bio, eps_v)) - na * math.log(va_bio) - nb * math.log(vb_bio), 0.0)
+            w_par = B_par / (B_par + math.log(max(na + nb + 2.0, 3.0)))
+            va_eff = w_par * va_bio + (1.0 - w_par) * vp_bio
+            vb_eff = w_par * vb_bio + (1.0 - w_par) * vp_bio
+
+            voa_eff, vob_eff = 1.0, 1.0
+            if d_perp > 0:
+                vo_a = max(max(leaf_d2_sum[a] - va_tot, 0.0) / float(d_perp) - max(leaf_s2uk_avg[a] - s2p_a, 0.0) / float(d_perp), eps_v)
+                vo_b = max(max(leaf_d2_sum[b] - vb_tot, 0.0) / float(d_perp) - max(leaf_s2uk_avg[b] - s2p_b, 0.0) / float(d_perp), eps_v)
+                vo_p = (na * vo_a + nb * vo_b) / (na + nb)
+                B_perp = max((na + nb) * math.log(max(vo_p, eps_v)) - na * math.log(vo_a) - nb * math.log(vo_b), 0.0)
+                w_perp = B_perp / (B_perp + math.log(max(na + nb + 2.0, 3.0)))
+                voa_eff = w_perp * vo_a + (1.0 - w_perp) * vo_p
+                vob_eff = w_perp * vo_b + (1.0 - w_perp) * vo_p
+
+            pa_arr[qi] = a; pb_arr[qi] = b
+            ma_arr[qi] = mu_a; mb_arr[qi] = mu_b
+            va_arr[qi] = va_eff; vb_arr[qi] = vb_eff
+            voa_arr[qi] = voa_eff; vob_arr[qi] = vob_eff
+
+        # Bounded-memory streaming cell chunks (<= ~64 MB per block regardless of N or K!)
+        from ._backends import pair1d_eb_qda_vote_cpp, csr_shot_var_batch_zero_copy_cpp
+        act_i8 = (wk_tot > 0.0).astype(np.int8)
+        chunk_n = min(N, max(4096, 8_000_000 // max(n_pairs, 1)))
+        s_new = np.empty(N, dtype=np.int64)
+        L_safe_c = np.maximum(np.asarray(L_ctx_c, dtype=np.float64), 1.0) if (use_shot and L_ctx_c is not None) else None
+        G_raw_v = Y_raw_c.shape[1] if has_shot_raw else 0
+        p_blk_v = max(16, min(512, 16_000_000 // max(G_raw_v, 1))) if has_shot_raw else n_pairs
+        for c0 in range(0, N, chunk_n):
+            c1 = min(c0 + chunk_n, N)
+            P_blk = Z_sub[c0:c1] @ U_sub_all  # (nb, n_pairs)
+            S2_blk = None
+            if has_shot_raw:
+                L_blk = L_safe_c[c0:c1]
+                idx_blk = np.arange(c0, c1, dtype=np.int64) if is_csr_raw else None
+                Y_sl_csr = None
+                Y_sl_den = None
+                if not is_csr_raw:
+                    Y_sl = Y_raw_c[c0:c1]
+                    if sp.issparse(Y_sl):
+                        Y_sl_csr = Y_sl if (sp.isspmatrix_csr(Y_sl) or isinstance(Y_sl, sp.csr_array)) else Y_sl.tocsr()
+                    else:
+                        Y_sl_den = np.asarray(Y_sl, dtype=np.float64)
+                if A2_pairs is not None:
+                    if is_csr_raw:
+                        S2_blk = csr_shot_var_batch_zero_copy_cpp(Y_raw_c, idx_blk, L_blk, A2_pairs)
+                        if S2_blk is None:
+                            S2_blk = np.asarray(Y_raw_c[c0:c1] @ A2_pairs, dtype=np.float64) / (L_blk[:, None] ** 2)
+                    elif Y_sl_csr is not None:
+                        S2_blk = csr_shot_var_batch_zero_copy_cpp(Y_sl_csr, None, L_blk, A2_pairs)
+                        if S2_blk is None:
+                            S2_blk = np.asarray(Y_sl_csr @ A2_pairs, dtype=np.float64) / (L_blk[:, None] ** 2)
+                    else:
+                        S2_blk = (Y_sl_den @ A2_pairs) / (L_blk[:, None] ** 2)
+                    S2_blk = np.maximum(S2_blk, 0.0)
+                else:
+                    S2_blk = np.empty((c1 - c0, n_pairs), dtype=np.float64)
+                    Y_csr_slice = None
+                    for q0 in range(0, n_pairs, p_blk_v):
+                        q1 = min(q0 + p_blk_v, n_pairs)
+                        A_pb = V_sc_c @ (Q_or_c @ U_y_pairs[:, q0:q1])
+                        A_pb **= 2
+                        if is_csr_raw:
+                            sb = csr_shot_var_batch_zero_copy_cpp(Y_raw_c, idx_blk, L_blk, A_pb)
+                            if sb is None:
+                                if Y_csr_slice is None:
+                                    Y_csr_slice = Y_raw_c[c0:c1]
+                                sb = np.asarray(Y_csr_slice @ A_pb, dtype=np.float64) / (L_blk[:, None] ** 2)
+                        elif Y_sl_csr is not None:
+                            sb = csr_shot_var_batch_zero_copy_cpp(Y_sl_csr, None, L_blk, A_pb)
+                            if sb is None:
+                                sb = np.asarray(Y_sl_csr @ A_pb, dtype=np.float64) / (L_blk[:, None] ** 2)
+                        else:
+                            sb = (Y_sl_den @ A_pb) / (L_blk[:, None] ** 2)
+                        S2_blk[:, q0:q1] = np.maximum(sb, 0.0)
+                        del A_pb
+            s_blk_out = pair1d_eb_qda_vote_cpp(
+                P_blk, S2_blk, s2_uk_tot[c0:c1] if use_shot else None, d2_sub[c0:c1],
+                pa_arr, pb_arr, ma_arr, mb_arr, va_arr, vb_arr, voa_arr, vob_arr,
+                act_i8, d_perp,
+            )
+            if s_blk_out is None:
+                nb_c = c1 - c0
+                wins = np.zeros((nb_c, K), dtype=np.float64)
+                d2_blk = d2_sub[c0:c1]
+                s2uk_blk = s2_uk_tot[c0:c1] if use_shot else None
+                for qi in range(n_pairs):
+                    a, b = int(pa_arr[qi]), int(pb_arr[qi])
+                    p_col = P_blk[:, qi]
+                    s2p = S2_blk[:, qi] if S2_blk is not None else 0.0
+                    da_sq = (p_col - ma_arr[qi]) ** 2
+                    db_sq = (p_col - mb_arr[qi]) ** 2
+                    dav = np.maximum(va_arr[qi] + s2p, eps_v)
+                    dbv = np.maximum(vb_arr[qi] + s2p, eps_v)
+                    ll_a = -0.5 * (da_sq / dav + np.log(dav))
+                    ll_b = -0.5 * (db_sq / dbv + np.log(dbv))
+                    if d_perp > 0:
+                        r2_a = np.maximum(d2_blk[:, a] - da_sq, 0.0)
+                        r2_b = np.maximum(d2_blk[:, b] - db_sq, 0.0)
+                        s2o = np.maximum(s2uk_blk - s2p, 0.0) / float(d_perp) if s2uk_blk is not None else 0.0
+                        doa = np.maximum(voa_arr[qi] + s2o, eps_v)
+                        dob = np.maximum(vob_arr[qi] + s2o, eps_v)
+                        ll_a = ll_a - 0.5 * (r2_a / doa + float(d_perp) * np.log(doa))
+                        ll_b = ll_b - 0.5 * (r2_b / dob + float(d_perp) * np.log(dob))
+                    diff_ll = ll_b - ll_a
+                    wins[:, b] += (diff_ll > 0.0)
+                    wins[:, a] += (diff_ll < 0.0)
+                    eq = (diff_ll == 0.0)
+                    if np.any(eq):
+                        wins[eq, a] += 0.5; wins[eq, b] += 0.5
+                s_blk_out = np.argmax(wins - 1e-12 * d2_blk, axis=1).astype(np.int64)
+            s_new[c0:c1] = s_blk_out
+        if len(np.unique(s_new)) < len(active):
+            break
+        s_cur = s_new
+
+    return s_cur
 
 def partition_arm_blind(
     Z: np.ndarray,
@@ -1249,6 +1456,7 @@ def partition_arm_blind(
     d: np.ndarray,
     Y_raw=None,
     V_sc: np.ndarray | None = None,
+    neff_group: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Arm-blind donor-conditioned unimodal state partition.
 
@@ -1259,8 +1467,9 @@ def partition_arm_blind(
     if Y.shape[1] == 0:
         return np.zeros(len(d), dtype=np.int64), {"K": 1, "K_tree": 1, "frame": fr, "tree": []}
     shot_ctx = (Y_raw, V_sc, fr.get("Q_or"), L) if (Y_raw is not None and V_sc is not None) else None
-    first, tr = _joint_unimodal_tree(Y, d, shot_ctx=shot_ctx)
+    d_tree = neff_group if neff_group is not None else d
+    first, tr = _joint_unimodal_tree(Y, d_tree, shot_ctx=shot_ctx)
     K_tree = int(first.max()) + 1
-    s = _pair1d_eb_leaf_assign(Y, L, first, d, shot_ctx=shot_ctx) if K_tree > 1 else first.copy()
+    s = _pair1d_eb_leaf_assign(Y, L, first, d, shot_ctx=shot_ctx, neff_group=neff_group) if K_tree > 1 else first.copy()
     K_found = int(s.max()) + 1
     return s, {"K": K_found, "K_tree": K_tree, "frame": fr, "tree": tr}

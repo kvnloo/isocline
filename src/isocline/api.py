@@ -11,13 +11,14 @@ import scipy.stats as stats
 from statsmodels.stats.multitest import multipletests
 
 from ._backends import resolve_backend
-from ._estimability import resolve_stratum_design
+from ._estimability import _snap_block_constant_metadata, _within_block_center_design, resolve_stratum_design
 from .math_core import (
     canonicalize_sparse_checked,
     iter_row_chunks,
     build_design_and_contrast,
     build_design_and_contrast_full,
     compute_strata_sufficient_stats,
+    fit_companion_dispersion_test,
     fit_isocline_atom,
     fit_joint_stratum_global,
     resolve_block_mode,
@@ -150,9 +151,10 @@ def _first_occurrence_positions(codes: np.ndarray, n_unique: int) -> np.ndarray:
 
 def _drop_unused_categories(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
-    for col in out.columns:
-        if isinstance(out[col].dtype, pd.CategoricalDtype):
-            out[col] = out[col].cat.remove_unused_categories()
+    for j in range(out.shape[1]):
+        s = out.iloc[:, j]
+        if isinstance(s.dtype, pd.CategoricalDtype):
+            out.isetitem(j, s.cat.remove_unused_categories())
     return out
 
 
@@ -217,7 +219,7 @@ def bulk(
             missing = sorted(set(sample_ids) - set(metadata.index))[:5]
             raise ValueError(f"counts sample index does not match metadata.index (e.g. missing {missing}).")
         meta_aligned = _drop_unused_categories(metadata.loc[sample_ids])
-        Y = np.asarray(counts.values, dtype=np.float64)
+        Y = counts.to_numpy(dtype=np.float64, na_value=np.nan)
     else:
         Y = canonicalize_sparse_checked(counts)
         meta_aligned = _drop_unused_categories(metadata)
@@ -238,6 +240,8 @@ def bulk(
     if block is not None:
         if block not in meta_aligned.columns:
             raise ValueError(f"block column {block!r} not found in metadata.")
+        if int((meta_aligned.columns == block).sum()) > 1:
+            raise ValueError(f"block column {block!r} is duplicated in metadata; deduplicate column names first.")
         if meta_aligned[block].isna().any():
             raise ValueError(f"block column {block!r} contains missing (NaN) values.")
         block_id, _ = pd.factorize(meta_aligned[block], sort=True)
@@ -245,7 +249,8 @@ def bulk(
 
     donor_idx = np.arange(D, dtype=np.int64)
     stratum_idx = np.zeros(D, dtype=np.int64)
-    X, X0, X1, coef_cols, _ = build_design_and_contrast(meta_aligned, formula, contrast)
+    meta_design = _snap_block_constant_metadata(meta_aligned, block_id, exclude_cols={block} if block is not None else None, formula=formula)
+    X, X0, X1, coef_cols, _ = build_design_and_contrast(meta_design, formula, contrast)
 
     st = compute_strata_sufficient_stats(Y, donor_idx, stratum_idx, K=1, D=D, backend=b)
     res = fit_isocline_atom(
@@ -398,7 +403,12 @@ def _run_state_geometry_de(
         # 1. Arm-blind donor-conditioned hollow correlation chart + rotation-invariant unimodal tree partition
         Z_chart, chart_diag = pooled_hollow_chart(Y_work, donor_work, D, chunk_size=chunk_size)
         _V_sc_chart = chart_diag.pop("V_sc", None)
-        strata_work, geo_diag = partition_arm_blind(Z_chart, L_work, donor_work, Y_raw=Y_work, V_sc=_V_sc_chart)
+        _blk_same_x = False
+        if block_id is not None:
+            _, _b_inv_x = np.unique(block_id, return_inverse=True)
+            _blk_same_x = not bool(np.any(_within_block_center_design(X, _b_inv_x, int(_b_inv_x.max()) + 1) != 0.0))
+        _neff_grp_work = block_id[donor_work] if (block_id is not None and _blk_same_x) else donor_work
+        strata_work, geo_diag = partition_arm_blind(Z_chart, L_work, donor_work, Y_raw=Y_work, V_sc=_V_sc_chart, neff_group=_neff_grp_work)
         del _V_sc_chart
         K = int(geo_diag["K"])
         if n_zero_dropped > 0:
@@ -667,6 +677,7 @@ def _run_state_geometry_de(
             p_global = p_out.copy()
 
     padj = _bh_tested_only(p_out, tested_any)
+    p_disp_auto, q_disp_auto = fit_companion_dispersion_test(st_all, valid_strata, X, X0.shape[1], tested_any, block_id=block_id, X_raw=X_raw, L_raw=L_raw)
     table = pd.DataFrame({
         "gene": gene_names,
         "log2fc": lfc_out,
@@ -680,6 +691,8 @@ def _run_state_geometry_de(
         "pval_global": p_global,
         "pval_smooth": np.ones(G, dtype=np.float64),
         "pval_rare": p_out,
+        "pval_disp": p_disp_auto,
+        "padj_disp": q_disp_auto,
         "converged": conv_any,
     })
 
@@ -787,6 +800,8 @@ def de(
         raise ValueError(f"donor_key {donor_key!r} not found in adata.obs.")
     if adata.obs[donor_key].isna().any():
         raise ValueError(f"donor_key {donor_key!r} contains missing (NaN) values.")
+    if int((adata.obs.columns == donor_key).sum()) > 1:
+        raise ValueError(f"donor_key column {donor_key!r} is duplicated in adata.obs; deduplicate column names first.")
     donor_col = adata.obs[donor_key]
 
     if donor_metadata is None:
@@ -802,16 +817,34 @@ def de(
         first_pos = _first_occurrence_positions(donor_idx, D)
         meta_donor = adata.obs.iloc[first_pos].copy()
         meta_donor.index = uniq_donors
-        X, X0, X1, coef_cols, factor_keys, X_raw_d, L_raw_d = build_design_and_contrast_full(meta_donor, formula, contrast)
+        block_id = None
+        if block is not None:
+            if block not in meta_donor.columns:
+                raise ValueError(f"block column {block!r} not found in donor metadata.")
+            if int((meta_donor.columns == block).sum()) > 1:
+                raise ValueError(f"block column {block!r} is duplicated in donor metadata; deduplicate column names first.")
+            if meta_donor[block].isna().any():
+                raise ValueError(f"block column {block!r} contains missing (NaN) values.")
+            block_id, _ = pd.factorize(meta_donor[block], sort=True)
+            block_id = block_id.astype(np.int32)
+        meta_donor_design = _snap_block_constant_metadata(
+            meta_donor, block_id, exclude_cols={donor_key} | ({block} if block is not None else set()), formula=formula
+        )
+        X, X0, X1, coef_cols, factor_keys, X_raw_d, L_raw_d = build_design_and_contrast_full(meta_donor_design, formula, contrast)
         formula_tokens = set()
         for fk in factor_keys:
             formula_tokens.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(fk.name())))
         if block is not None:
             formula_tokens.add(block)
-        for col_c in adata.obs.columns:
+        seen_obs_cols = set()
+        for j_c in range(adata.obs.shape[1]):
+            col_c = adata.obs.columns[j_c]
+            if col_c in seen_obs_cols:
+                continue
+            seen_obs_cols.add(col_c)
             if col_c == donor_key or col_c not in formula_tokens:
                 continue
-            vals_c = adata.obs[col_c]
+            vals_c = adata.obs.iloc[:, j_c]
             c_codes, _ = pd.factorize(vals_c, use_na_sentinel=True)
             first_c = c_codes[first_pos]
             if np.any(c_codes != first_c[donor_idx]):
@@ -843,19 +876,24 @@ def de(
         meta_donor.index = uniq_donors
         offset = _subset_optional_dg_matrix(offset, present_mask, uniq_donors, len(meta_ids), G)
         weights = _subset_optional_dg_matrix(weights, present_mask, uniq_donors, len(meta_ids), G)
-        X, X0, X1, coef_cols, _, X_raw_d, L_raw_d = build_design_and_contrast_full(meta_donor, formula, contrast)
+        block_id = None
+        if block is not None:
+            if block not in meta_donor.columns:
+                raise ValueError(f"block column {block!r} not found in donor metadata.")
+            if int((meta_donor.columns == block).sum()) > 1:
+                raise ValueError(f"block column {block!r} is duplicated in donor metadata; deduplicate column names first.")
+            if meta_donor[block].isna().any():
+                raise ValueError(f"block column {block!r} contains missing (NaN) values.")
+            block_id, _ = pd.factorize(meta_donor[block], sort=True)
+            block_id = block_id.astype(np.int32)
+        meta_donor_design = _snap_block_constant_metadata(
+            meta_donor, block_id, exclude_cols={donor_key} | ({block} if block is not None else set()), formula=formula
+        )
+        X, X0, X1, coef_cols, _, X_raw_d, L_raw_d = build_design_and_contrast_full(meta_donor_design, formula, contrast)
     p, p0, q = X.shape[1], X0.shape[1], X1.shape[1]
 
     off_dg = _validate_optional_dg_matrix(offset, D, G, "offset", nonneg=False)
     wt_dg = _validate_optional_dg_matrix(weights, D, G, "weights", nonneg=True)
-    block_id = None
-    if block is not None:
-        if block not in meta_donor.columns:
-            raise ValueError(f"block column {block!r} not found in donor metadata.")
-        if meta_donor[block].isna().any():
-            raise ValueError(f"block column {block!r} contains missing (NaN) values.")
-        block_id, _ = pd.factorize(meta_donor[block], sort=True)
-        block_id = block_id.astype(np.int32)
 
     # Exact Bulk / Global Pseudobulk limit when N == D or both basis and strata_key are None!
     if strata_key is None and (N == D or basis is None):
@@ -871,11 +909,13 @@ def de(
             lfc_threshold=float(lfc_threshold), run_shrink=True, warn_low_df=True, backend=b,
         )
         padj = _bh_tested_only(res["pval"], res["tested"])
+        p_disp_bnone, q_disp_bnone = fit_companion_dispersion_test(st, np.array([True]), X, X0.shape[1], res["tested"], block_id=block_id, X_raw=X_raw_d, L_raw=L_raw_d)
         table = pd.DataFrame({
             "gene": gene_names,
             "log2fc": res["log2fc"], "log2fc_shrunk": res["log2fc_shrunk"],
             "se": res["se"], "stat": res["stat"], "pval": res["pval"], "padj": padj, "lfsr": res["lfsr"],
             "pval_global": res["pval"], "pval_smooth": np.ones(G), "pval_rare": np.ones(G),
+            "pval_disp": p_disp_bnone, "padj_disp": q_disp_bnone,
             "converged": res["converged"],
         })
         return IsoclineResult(
@@ -1272,6 +1312,7 @@ def de(
     p_omni = combine_weighted_simes(np.vstack(active_p), weights=None)
     padj = _bh_tested_only(p_omni, tested_any)
 
+    p_disp_exp, q_disp_exp = fit_companion_dispersion_test(st_all, valid_strata, X, X0.shape[1], tested_any, block_id=block_id, X_raw=X_raw_d, L_raw=L_raw_d)
     table = pd.DataFrame({
         "gene": gene_names,
         "log2fc": res_glob["log2fc"],
@@ -1285,6 +1326,8 @@ def de(
         "pval_global": p_global,
         "pval_smooth": p_smooth,
         "pval_rare": p_rare,
+        "pval_disp": p_disp_exp,
+        "padj_disp": q_disp_exp,
         "converged": res_glob["converged"],
     })
 
