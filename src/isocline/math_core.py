@@ -1881,7 +1881,7 @@ def _run_sym_cmr_em(bv: np.ndarray, sv: np.ndarray, wv: np.ndarray, w_sum: float
             return 0.0, 0.0, w_g, pi0, -1e300
         step = float(np.clip(-np.sum(w_g * (bv + delta)) / curv, -1.0, 1.0))
         delta += step
-        if abs(step) < 1e-8 and abs(pi0 - pi0_prev) < 1e-6 and float(np.max(np.abs(pi_sym - pi_sym_prev))) < 1e-6:
+        if abs(step) < 1e-11 and abs(pi0 - pi0_prev) < 1e-9 and float(np.max(np.abs(pi_sym - pi_sym_prev))) < 1e-9:
             break
     z = (bv + delta) / sv
     z2 = z * z
@@ -1984,7 +1984,7 @@ def _contrast_mode_refinement(
         raw_vif = 1.0
     exc = max(raw_vif - 1.0, 0.0)
     sh_v = max(0.0, 1.0 - (2.0 / float(nu)) / max(exc * exc, 1e-12))
-    vif_df = (1.0 + exc * sh_v) * (float(nu) / float(max(nu - 2, 1)))
+    vif_df = (1.0 + exc * sh_v) * (float(nu + 2) / float(max(nu, 1)))
     var_vif = vif_df / max(curv, 1e-12)
 
     # Exact O(D * G) 1-step Newton leave-one-donor/block-out Tukey jackknife variance (single BLAS matvec -> < 1 ms at D=200, G=20k!)
@@ -2518,7 +2518,7 @@ def _solve_random_intercept_gls(
         # Whitened PQL working residual with exact C^infty sum-before-divide expected-deviance denominator:
         # Blends smoothly from e_d at rc=0 (th_b=0) to 1.0 at high ICC (th_b->1), preventing low-count EB prior collapse.
         _dnb_f = _nb_dev_elem(mu_u)
-        _ed_f, _ = expected_deviance_moments(np.maximum(mu_u, 1e-12), k, phic_w, backend="cpp")
+        _ed_f, _ = expected_deviance_moments(np.maximum(mu_u, 1e-12), k, phic_w, backend="cpp", serial=True)
         _ed_re = np.maximum(1.0 - ((1.0 - th_b[inv_b]) ** 2) * (1.0 - np.maximum(_ed_f, 0.0)), 1e-6)
         r_pql = u_b[inv_b] + (Cc - mu_u) / np.maximum(mu_u, 1e-12)
         r_wbm = (B_ind @ (w * r_pql)) * inv_Wb
@@ -3796,7 +3796,7 @@ def fit_joint_stratum_global(
     if q == 1:
         inv_ln2 = 1.0 / np.log(2.0)
         lfc_e = beta_c_all[0] * inv_ln2
-        se_e = np.sqrt(np.maximum(s2_post * finv_cc_all[:, 0, 0] + V_gauge_all[:, 0, 0], 1e-30)) * inv_ln2
+        se_e = np.sqrt(np.maximum(V_tot_00, 1e-30)) * inv_ln2
         if lfc_threshold > 0.0:
             abs_lfc = np.abs(lfc_e)
             t_hi = (abs_lfc - lfc_threshold) / np.maximum(se_e, 1e-12)

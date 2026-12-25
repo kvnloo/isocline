@@ -1473,8 +1473,8 @@ ISOCLINE_API void solve_firth_qlf_c(
 
     #pragma omp parallel
     {
-        std::vector<double> y0((size_t)D), beta(p), beta0(p0), mu((size_t)D), w((size_t)D);
-        std::vector<double> F_full((size_t)p * p), F_inv((size_t)p * p);
+        std::vector<double> y0((size_t)D), beta(p), beta0(p0), mu((size_t)D), eta_f((size_t)D), w((size_t)D);
+        std::vector<double> F_full((size_t)p * p), F_inv((size_t)p * p), dF((size_t)p * p), M_mat((size_t)p * p), M_pow((size_t)p * p), M_tmp((size_t)p * p);
         std::vector<double> F_null((size_t)p0 * p0), F_null_inv((size_t)p0 * p0);
         std::vector<double> grad(p), step(p), rhs(p);
 
@@ -1554,6 +1554,7 @@ ISOCLINE_API void solve_firth_qlf_c(
                 double eta = logL[d] + (offset_dg ? offset_dg[d * G + g] : 0.0);
                 for (int i = 0; i < p; ++i) eta += X[d * p + i] * beta[i];
                 eta = std::clamp(eta, -25.0, 25.0);
+                eta_f[d] = eta;
                 double md = std::exp(eta);
                 mu[d] = md;
                 double denom = std::max(k[d] + phi[d * G + g] * md, 1e-12);
@@ -1664,26 +1665,89 @@ ISOCLINE_API void solve_firth_qlf_c(
             }
 
             std::fill(F_full.begin(), F_full.end(), 0.0);
-            double dev_sum_null = 0.0;
+            std::fill(dF.begin(), dF.end(), 0.0);
+            double dev_diff = 0.0;
+            double max_deta = 0.0;
             for (int64_t d = 0; d < D; ++d) {
                 double eta = logL[d] + (offset_dg ? offset_dg[d * G + g] : 0.0);
                 for (int i = 0; i < p0; ++i) eta += X0[d * p0 + i] * beta0[i];
                 eta = std::clamp(eta, -25.0, 25.0);
                 double md = std::exp(eta);
-                double denom = std::max(k[d] + phi[d * G + g] * md, 1e-12);
+                double ph = phi[d * G + g];
+                double kd = k[d];
+                double ks = std::max(kd, 1e-12);
+                double ps = std::max(ph, 1e-8);
+                double mu_f = mu_out[d * G + g];
+                double denom = std::max(kd + ph * md, 1e-12);
+                double denom_f = std::max(kd + ph * mu_f, 1e-12);
                 double ow = weights_dg ? std::max(weights_dg[d * G + g], 0.0) : 1.0;
                 double wd = ow * (md / denom);
+                double d_eta = eta_f[d] - eta;
+                if (std::abs(d_eta) > max_deta) max_deta = std::abs(d_eta);
+                double ex = std::expm1(d_eta);
+                double dw = ow * (kd * md * ex) / (denom * denom_f);
                 for (int i = 0; i < p; ++i) {
                     double xi = X[d * p + i] * wd;
-                    for (int j = 0; j <= i; ++j) F_full[i * p + j] += xi * X[d * p + j];
+                    double dxi = X[d * p + i] * dw;
+                    for (int j = 0; j <= i; ++j) {
+                        F_full[i * p + j] += xi * X[d * p + j];
+                        dF[i * p + j] += dxi * X[d * p + j];
+                    }
                 }
-                dev_sum_null += ow * nb_unit_dev(C[d * G + g], md, k[d], phi[d * G + g]);
+                double cd = C[d * G + g];
+                double r_nb = ks / ps;
+                double md_s = std::max(md, 1e-12);
+                double mu_s = std::max(mu_f, 1e-12);
+                double term_d;
+                if (md > 1e-11 && mu_f > 1e-11) {
+                    double lr = std::log1p((md_s * ex) / (md_s + r_nb));
+                    term_d = (2.0 / ks) * (cd * d_eta - (cd + r_nb) * lr);
+                } else {
+                    term_d = nb_unit_dev(cd, md_s, kd, ph) - nb_unit_dev(cd, mu_s, kd, ph);
+                }
+                dev_diff += ow * term_d;
             }
-            for (int i = 0; i < p; ++i)
-                for (int j = 0; j < i; ++j) F_full[j * p + i] = F_full[i * p + j];
+            for (int i = 0; i < p; ++i) {
+                for (int j = 0; j < i; ++j) {
+                    F_full[j * p + i] = F_full[i * p + j];
+                    dF[j * p + i] = dF[i * p + j];
+                }
+            }
             invert_sym_and_logdet(p, F_full.data(), F_inv.data(), logdet_null);
-            double Dstar_null = dev_sum_null - logdet_null;
-            deltaD_out[g] = std::max(0.0, Dstar_null - Dstar_full);
+            double logdet_diff = logdet_full - logdet_null;
+            if (max_deta < 0.2) {
+                double m_frob2 = 0.0;
+                for (int i = 0; i < p; ++i) {
+                    for (int j = 0; j < p; ++j) {
+                        double s = 0.0;
+                        for (int m = 0; m < p; ++m) s += F_inv[i * p + m] * dF[m * p + j];
+                        M_mat[i * p + j] = s;
+                        M_pow[i * p + j] = s;
+                        m_frob2 += s * s;
+                    }
+                }
+                if (m_frob2 < 1e-4) {
+                    double ld_ser = 0.0;
+                    for (int k_ord = 1; k_ord <= 8; ++k_ord) {
+                        double tr = 0.0;
+                        for (int i = 0; i < p; ++i) tr += M_pow[i * p + i];
+                        ld_ser += ((k_ord & 1) ? 1.0 : -1.0) * tr / (double)k_ord;
+                        if (k_ord < 8) {
+                            for (int i = 0; i < p; ++i) {
+                                for (int j = 0; j < p; ++j) {
+                                    double s = 0.0;
+                                    for (int m = 0; m < p; ++m) s += M_pow[i * p + m] * M_mat[m * p + j];
+                                    M_tmp[i * p + j] = s;
+                                }
+                            }
+                            M_pow.swap(M_tmp);
+                        }
+                    }
+                    logdet_diff = ld_ser;
+                }
+            }
+            (void)Dstar_full;
+            deltaD_out[g] = std::max(0.0, dev_diff + logdet_diff);
             if (converged_out) converged_out[g] = (conv_full && conv_null) ? 1 : 0;
         }
     }
@@ -2084,6 +2148,11 @@ struct NbMomentsTable {
     }
 };
 
+static const NbMomentsTable& _nb_moments_table() {
+    static const NbMomentsTable tbl;
+    return tbl;
+}
+
 ISOCLINE_API void expected_deviance_moments_c(
     int64_t D, int64_t G,
     const double* mu,    // (D, G)
@@ -2092,8 +2161,30 @@ ISOCLINE_API void expected_deviance_moments_c(
     double* e_out,       // (D, G)
     double* v_out        // (D, G)
 ) {
-    static const NbMomentsTable tbl;
+    const NbMomentsTable& tbl = _nb_moments_table();
     #pragma omp parallel for schedule(static)
+    for (int64_t g = 0; g < G; ++g) {
+        for (int64_t d = 0; d < D; ++d) {
+            size_t idx = (size_t)d * (size_t)G + (size_t)g;
+            double kd = std::max(k[d], 1e-12);
+            double mu_e = std::max(mu[idx] / kd, 1e-12);
+            double phi_e = std::max(phi[idx], 1e-10);
+            if (!tbl.eval(mu_e, phi_e, e_out[idx], v_out[idx])) {
+                nb_exact_deviance_moments(mu_e, phi_e, e_out[idx], v_out[idx]);
+            }
+        }
+    }
+}
+
+ISOCLINE_API void expected_deviance_moments_serial_c(
+    int64_t D, int64_t G,
+    const double* mu,    // (D, G)
+    const double* k,     // (D,)
+    const double* phi,   // (D, G)
+    double* e_out,       // (D, G)
+    double* v_out        // (D, G)
+) {
+    const NbMomentsTable& tbl = _nb_moments_table();
     for (int64_t g = 0; g < G; ++g) {
         for (int64_t d = 0; d < D; ++d) {
             size_t idx = (size_t)d * (size_t)G + (size_t)g;

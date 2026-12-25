@@ -109,6 +109,22 @@ class IsoclineResult:
         return pd.DataFrame(cell_mat, index=idx_out, columns=genes)
 
 
+def _combine_tested_simes(
+    p_mat: np.ndarray,
+    tested_mat: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Unweighted Simes across all K supported strata (valid under PRDS; untested strata held at p=1.0)."""
+    t_mask = np.asarray(tested_mat, dtype=bool) & np.isfinite(p_mat)
+    has_t = np.any(t_mask, axis=0)
+    k_all = float(p_mat.shape[0])
+    p_eff = np.where(t_mask, np.clip(np.nan_to_num(p_mat, nan=1.0), 0.0, 1.0), 1.0)
+    p_srt = np.sort(p_eff, axis=0)
+    ranks = np.arange(1, p_mat.shape[0] + 1, dtype=np.float64)[:, None]
+    ratios = p_srt * (k_all / ranks)
+    p_sm = np.where(has_t, np.clip(np.min(ratios, axis=0), 0.0, 1.0), 1.0)
+    return p_sm, has_t
+
+
 def _bh_tested_only(pvals: np.ndarray, tested: np.ndarray) -> np.ndarray:
     """Apply Benjamini-Hochberg strictly over tested/expressed genes (NaN for never-expressed genes)."""
     padj = np.full(len(pvals), np.nan, dtype=np.float64)
@@ -452,7 +468,7 @@ def _run_state_geometry_de(
     X_raw: np.ndarray | None = None,
     L_raw: np.ndarray | None = None,
 ) -> IsoclineResult:
-    """Arm-blind donor-conditioned state geometry + per-state calibrated Firth QLF + Bonferroni + BH."""
+    """Arm-blind donor-conditioned state geometry + per-state calibrated Firth QLF + Simes + BH."""
     N_orig, G = Y.shape
     p0, q = X0.shape[1], X1.shape[1]
 
@@ -774,7 +790,7 @@ def _run_state_geometry_de(
         block_mode_out = am["block_mode"]
         block_icc_out = max(block_icc_out, float(am["block_icc"]))
 
-    # 4. Combine across supported states: exact Bonferroni (min_k p_k * n_sup) + BH over tested genes!
+    # 4. Combine across supported states: unweighted Simes across all supported states + BH over tested genes!
     if n_sup == 1:
         p_out = P_list[0].copy()
         lfc_out = LFC_list[0].copy()
@@ -799,7 +815,7 @@ def _run_state_geometry_de(
         conv_any = np.all(np.where(TEST_mat, CONV_mat, True), axis=0)
         P_eff = np.where(TEST_mat, np.nan_to_num(P_mat, nan=1.0), 1.0)
         p_min = np.min(P_eff, axis=0)
-        p_out = np.where(tested_any, np.minimum(1.0, float(n_sup) * p_min), 1.0)
+        p_out, _ = _combine_tested_simes(P_mat, TEST_mat)
 
         # Symmetry-respecting tie-averaged effect/se/stat at winning state(s)
         tied = (P_eff == p_min[None, :]) & TEST_mat
@@ -925,7 +941,7 @@ def _run_state_geometry_de(
             "block_mode": block_mode_out,
             "block_icc": float(block_icc_out),
             "basis_used": "within_donor_pca",
-            "reference_measure_mode": "bonferroni_supported_states",
+            "reference_measure_mode": "simes_supported_states",
             "backend": backend,
             "n_cells": N,
             "n_donors": D,
@@ -1626,7 +1642,7 @@ def de(
     With ``basis="auto"`` (default), Isocline partitions cells arm-blind using a within-donor hollow
     correlation chart, a donor-replicated unimodal valley tree, and one-step pooled-within-leaf
     Mahalanobis assignment, then runs calibrated donor-level Firth QLF per design-supported state
-    combined by Bonferroni and Benjamini-Hochberg. Unimodal single-population shifts (and two-state
+    combined by unweighted Simes across all supported states and Benjamini-Hochberg. Unimodal single-population shifts (and two-state
     composition shifts up to ~4 within-state SD apart) stay ``K = 1`` and are tested as global DE;
     pass an explicit embedding (e.g. ``basis="X_pca"``) to absorb continuous abundance gradients,
     or pass ``strata_key=`` when cell-type identity is known (including strong cell-type-specific
@@ -1951,6 +1967,7 @@ def de(
     stratum_se = np.full((K, G), np.nan, dtype=np.float64)
     stratum_df = np.ones((K, G), dtype=np.float64)
     stratum_p = np.ones((K, G), dtype=np.float64)
+    stratum_tested = np.zeros((K, G), dtype=bool)
     stratum_lfc_s = np.full((K, G), np.nan, dtype=np.float64) if compute_stratum_shrink else None
     stratum_lfsr = np.full((K, G), np.nan, dtype=np.float64) if compute_stratum_shrink else None
     tested_any = np.zeros(G, dtype=bool)
@@ -2025,6 +2042,7 @@ def de(
         stratum_se[k] = am["se"]
         stratum_df[k] = am["df_total"]
         stratum_p[k] = am["pval"]
+        stratum_tested[k] = am["tested"]
         if compute_stratum_shrink:
             stratum_lfc_s[k] = am["log2fc_shrunk"]
             stratum_lfsr[k] = am["lfsr"]
@@ -2210,12 +2228,18 @@ def de(
         if q == 1:
             peak_lfc = np.where(best_r_p < p_global, lfc_rmg[best_r, np.arange(G)], res_glob["log2fc"])
 
-    active_p = [p_global]
     if has_smooth:
-        active_p.append(p_smooth)
-    if has_rare:
-        active_p.append(p_rare)
-    p_omni = combine_weighted_simes(np.vstack(active_p), weights=None)
+        active_p = [p_global, p_smooth]
+        if has_rare:
+            active_p.append(p_rare)
+        p_omni = combine_weighted_simes(np.vstack(active_p), weights=None)
+    elif Kv >= 2 and np.any(ran_k):
+        _ws_k = val_k[ran_k]
+        _p_ws, _has_ws = _combine_tested_simes(stratum_p[_ws_k], stratum_tested[_ws_k])
+        _p_comb = combine_weighted_simes(np.vstack([p_global, _p_ws]), weights=None)
+        p_omni = np.where(_has_ws, _p_comb, p_global)
+    else:
+        p_omni = p_global
     padj = _bh_tested_only(p_omni, tested_any)
 
     if _is_bin_sup:

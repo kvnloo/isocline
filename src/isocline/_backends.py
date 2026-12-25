@@ -72,6 +72,10 @@ def _configure_c_abi(lib):
     lib.expected_deviance_moments_c.argtypes = [
         ctypes.c_int64, ctypes.c_int64, c_dp, c_dp, c_dp, c_dp, c_dp,
     ]
+    lib.expected_deviance_moments_serial_c.argtypes = [
+        ctypes.c_int64, ctypes.c_int64, c_dp, c_dp, c_dp, c_dp, c_dp,
+    ]
+    lib.expected_deviance_moments_serial_c.restype = None
     lib.pairwise_shifts_c.argtypes = [
         ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
         c_dp, c_dp, c_dp, c_dp, c_dp, c_i32p, c_dp, c_dp,
@@ -335,7 +339,13 @@ def _orthonormalize_design(X: np.ndarray, X0: np.ndarray):
         Q0, R0 = np.linalg.qr(X0, mode="reduced")
         M01 = Q0.T @ X1
         X1_orth = X1 - Q0 @ M01
+        M01_2 = Q0.T @ X1_orth
+        X1_orth = X1_orth - Q0 @ M01_2
+        M01 = M01 + M01_2
         Q1, R1 = np.linalg.qr(X1_orth, mode="reduced")
+        sgn1 = np.where(np.diag(R1) < 0.0, -1.0, 1.0)
+        Q1 = Q1 * sgn1[None, :]
+        R1 = R1 * sgn1[:, None]
         Q = np.hstack([Q0, Q1]) * s
         Q0_s = Q[:, :p0]
         R = np.zeros((p, p), dtype=np.float64)
@@ -902,7 +912,7 @@ def _catmull_rom_np(p0, p1, p2, p3, t):
     return 0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
 
 
-def expected_deviance_moments(mu, k, phi, backend: str = "auto"):
+def expected_deviance_moments(mu, k, phi, backend: str = "auto", serial: bool = False):
     b = resolve_backend(backend)
     D, G = mu.shape
     if b == "cpp" or (b == "cuda" and _load_cpp_lib() is not None):
@@ -913,7 +923,8 @@ def expected_deviance_moments(mu, k, phi, backend: str = "auto"):
         phic = np.ascontiguousarray(phi, dtype=np.float64)
         e_o = np.empty((D, G), dtype=np.float64)
         v_o = np.empty((D, G), dtype=np.float64)
-        lib.expected_deviance_moments_c(
+        fn = lib.expected_deviance_moments_serial_c if serial else lib.expected_deviance_moments_c
+        fn(
             D, G, muc.ctypes.data_as(c_dp), kc.ctypes.data_as(c_dp), phic.ctypes.data_as(c_dp),
             e_o.ctypes.data_as(c_dp), v_o.ctypes.data_as(c_dp),
         )
@@ -1759,5 +1770,6 @@ def _pql_tiles(starts, solve, *, parallel, tile_bytes: int = 0):
         def init():
             lib.pql_worker_init_c()
             np.seterr(**errors)
+        lib.expected_deviance_moments_serial_c(0, 0, None, None, None, None, None)
         with ThreadPoolExecutor(max_workers=workers, initializer=init) as executor:
             list(executor.map(solve, starts))

@@ -6193,3 +6193,121 @@ def test_v090_multigroup_q2_pinned_v081_parity():
     ])
     np.testing.assert_allclose(pv[195:201], expected_p200, rtol=1e-11, atol=1e-12)
     assert abs(float(np.sum(pv)) - 119.79915324713014) < 1e-10
+
+
+def test_v091_tested_simes_combiner_invariance_and_negcorr_guard():
+    """Verify exact unweighted Simes over tested strata, permutation/arm-swap invariance, and r=-0.9 anti-corr null."""
+    rng = np.random.default_rng(91001)
+    D, G = 12, 180
+    n_ct = [50, 30, 20]
+    mu_base = rng.lognormal(np.log(0.8), 0.7, G)
+    rows, dons, grps, cts = [], [], [], []
+    for d in range(D):
+        grp = "case" if d >= D // 2 else "ctrl"
+        for c_idx, nc in enumerate(n_ct):
+            mu = mu_base.copy()
+            mu[c_idx * 15:(c_idx + 1) * 15] *= 8.0
+            if grp == "case":
+                mu[60:95] *= 1.85
+            rows.append(rng.poisson(mu[None, :] * np.exp(rng.normal(0.0, 0.15, (nc, G)))).astype(np.float32))
+            dons.extend([f"D{d}"] * nc)
+            grps.extend([grp] * nc)
+            cts.extend([f"CT{c_idx}"] * nc)
+    X = sp.csr_matrix(np.vstack(rows))
+    obs = pd.DataFrame({"d": dons, "g": pd.Categorical(grps, ["ctrl", "case"]), "ct": cts})
+    r = isocline.de(ad.AnnData(X=X, obs=obs), "d", "~ g", "g[T.case]", strata_key="ct", backend="cpp")
+    sp_p = r.stratum_pval.values.astype(np.float64)
+    fin = np.isfinite(sp_p) & np.isfinite(r.stratum_log2fc.values.astype(np.float64))
+    has = np.any(fin, axis=0)
+    k_all = float(sp_p.shape[0])
+    p_srt = np.sort(np.where(fin, np.clip(np.nan_to_num(sp_p, nan=1.0), 0.0, 1.0), 1.0), axis=0)
+    ranks = np.arange(1, sp_p.shape[0] + 1, dtype=np.float64)[:, None]
+    expected_st = np.clip(np.min(p_srt * (k_all / ranks), axis=0), 0.0, 1.0)
+    p_glob = r.table["pval_global"].fillna(1.0).values
+    p_pair = np.sort(np.vstack([p_glob, expected_st]), axis=0)
+    expected_sm = np.clip(np.minimum(2.0 * p_pair[0], p_pair[1]), 0.0, 1.0)
+    np.testing.assert_allclose(r.table["pval"].values[has], expected_sm[has], rtol=1e-11, atol=1e-12)
+    perm = rng.permutation(X.shape[0])
+    obs_sw = pd.DataFrame({"d": np.asarray(dons)[perm], "g": pd.Categorical(np.asarray(grps)[perm], ["case", "ctrl"]), "ct": np.asarray(cts)[perm]})
+    r_sw = isocline.de(ad.AnnData(X=X[perm].tocsr(), obs=obs_sw), "d", "~ g", "g[T.ctrl]", strata_key="ct", backend="cpp")
+    np.testing.assert_allclose(r.table["pval"].fillna(1.0).values, r_sw.table["pval"].fillna(1.0).values, rtol=1e-8, atol=1e-9)
+    sig = r.table["padj"].fillna(1.0).values < 0.05
+    assert int(sig[60:95].sum()) >= 30
+    assert int(sig[95:].sum()) <= 2
+    rng_n = np.random.default_rng(231040)
+    u_don = rng_n.normal(0.0, 0.35, (D, G))
+    rows_n, dons_n, grps_n, cts_n = [], [], [], []
+    for d in range(D):
+        grp = "case" if d >= D // 2 else "ctrl"
+        for k in range(4):
+            sgn = 1.0 if k < 2 else -1.0
+            eff_k = sgn * 0.9487 * u_don[d] + 0.3162 * rng_n.normal(0.0, 0.35, G)
+            rows_n.append(rng_n.poisson((mu_base * np.exp(eff_k))[None, :] * np.exp(rng_n.normal(0.0, 0.12, (25, G)))).astype(np.float32))
+            dons_n.extend([f"D{d}"] * 25); grps_n.extend([grp] * 25); cts_n.extend([f"S{k}"] * 25)
+    rn = isocline.de(ad.AnnData(X=sp.csr_matrix(np.vstack(rows_n)), obs=pd.DataFrame({"d": dons_n, "g": pd.Categorical(grps_n, ["ctrl", "case"]), "ct": cts_n})), "d", "~ g", "g[T.case]", strata_key="ct", backend="cpp")
+    assert int((rn.table["padj"].fillna(1.0) < 0.05).sum()) == 0
+    assert float((rn.table["pval"].fillna(1.0) < 0.05).mean()) < 0.08
+
+
+def test_v091_small_df_paired_vif_power_and_null_calibration():
+    """Verify (nu+2)/nu small-df paired bulk VIF tightens Stage-B SE vs v0.9.0's nu/(nu-2) pole while holding correlated null at 0 FPs."""
+    rng = np.random.default_rng(91002)
+    B, G = 4, 500
+    pat = np.repeat([f"P{i}" for i in range(B)], 2)
+    trt = pd.Categorical(["ctrl", "trt"] * B, ["ctrl", "trt"])
+    mu = rng.lognormal(np.log(120.0), 0.9, G)
+    b_eff = rng.normal(0.0, 0.7, (B, G))
+    fac = rng.normal(0.0, 0.25, (2 * B, 1)) * rng.normal(0.0, 1.0, (1, G))
+    Y_null = rng.poisson(mu[None] * np.exp(b_eff[np.repeat(np.arange(B), 2)] + fac + rng.normal(0.0, 0.08, (2 * B, G)))).astype(float)
+    md = pd.DataFrame({"cell": pat, "dex": trt}, index=[f"S{i}" for i in range(2 * B)])
+    r_null = isocline.bulk(pd.DataFrame(Y_null, index=md.index, columns=[f"G{j}" for j in range(G)]), md, "~ dex", "dex[T.trt]", block="cell", backend="cpp")
+    assert int((r_null.table["padj"].fillna(1.0) < 0.05).sum()) == 0
+    eff = np.zeros((2 * B, G))
+    eff[1::2, :150] = 0.65
+    Y_sig = rng.poisson(mu[None] * np.exp(b_eff[np.repeat(np.arange(B), 2)] + eff + rng.normal(0.0, 0.12, (2 * B, G)))).astype(float)
+    r_sig = isocline.bulk(pd.DataFrame(Y_sig, index=md.index, columns=[f"G{j}" for j in range(G)]), md, "~ dex", "dex[T.trt]", block="cell", backend="cpp")
+    assert float(np.nanmedian(r_sig.table["se"].values[:150])) < 0.34
+    assert int((r_sig.table["padj"].fillna(1.0).values[:150] < 0.05).sum()) >= 60
+
+
+def test_v091_default_auto_simes_and_strata_key_global_power():
+    """Verify default basis='auto' uses K_all unweighted Simes (strictly beats Bonferroni) AND strata_key= preserves pooled pval_global power."""
+    rng = np.random.default_rng(91015)
+    D, G, K = 12, 240, 3
+    n_ct = [45, 45, 45]
+    mu_base = rng.lognormal(np.log(0.9), 0.6, G)
+    rows, dons, grps, cts = [], [], [], []
+    for d in range(D):
+        grp = "case" if d >= D // 2 else "ctrl"
+        for k in range(K):
+            mu = mu_base.copy()
+            mu[k * 30:(k + 1) * 30] *= 18.0  # crisp cell-type markers so basis='auto' discovers K>=3 states!
+            if grp == "case":
+                mu[120:170] *= 1.65  # shared multi-state effect across all K states
+            rows.append(rng.poisson(mu[None, :] * np.exp(rng.normal(0.0, 0.14, (n_ct[k], G)))).astype(np.float32))
+            dons.extend([f"D{d}"] * n_ct[k]); grps.extend([grp] * n_ct[k]); cts.extend([f"CT{k}"] * n_ct[k])
+    ad_in = ad.AnnData(X=sp.csr_matrix(np.vstack(rows)), obs=pd.DataFrame({"d": dons, "g": pd.Categorical(grps, ["ctrl", "case"]), "ct": cts}))
+
+    # 1. Default basis="auto": must report reference_measure_mode="simes_supported_states" and exact K_all-Simes (strictly < Bonferroni!)
+    ra = isocline.de(ad_in, "d", "~ g", "g[T.case]", basis="auto", backend="cpp")
+    assert ra.diagnostics.get("reference_measure_mode") == "simes_supported_states"
+    sp_a = ra.stratum_pval.values.astype(np.float64)
+    assert sp_a.shape[0] >= 3
+    fin_a = np.isfinite(sp_a) & np.isfinite(ra.stratum_log2fc.values.astype(np.float64))
+    has_a = np.any(fin_a, axis=0)
+    k_all_a = float(sp_a.shape[0])
+    p_srt_a = np.sort(np.where(fin_a, np.clip(np.nan_to_num(sp_a, nan=1.0), 0.0, 1.0), 1.0), axis=0)
+    ranks_a = np.arange(1, sp_a.shape[0] + 1, dtype=np.float64)[:, None]
+    exp_simes_a = np.clip(np.min(p_srt_a * (k_all_a / ranks_a), axis=0), 0.0, 1.0)
+    exp_bonf_a = np.clip(p_srt_a[0] * k_all_a, 0.0, 1.0)
+    np.testing.assert_allclose(ra.table["pval"].values[has_a], exp_simes_a[has_a], rtol=1e-11, atol=1e-12)
+    # Must strictly improve over Bonferroni on concordant multi-state genes (fails live if Bonferroni is restored in _run_state_geometry_de!)
+    concord = has_a & (exp_bonf_a < 0.25) & (exp_bonf_a > 1e-10)
+    assert int(np.sum(ra.table["pval"].values[concord] < 0.85 * exp_bonf_a[concord])) >= 5
+
+    # 2. Labelled strata_key=: pooled pval_global must stay combined in pval (preserves shared-effect power!)
+    rs = isocline.de(ad_in, "d", "~ g", "g[T.case]", strata_key="ct", backend="cpp")
+    p_glob_s = rs.table["pval_global"].fillna(1.0).values
+    assert bool(np.all(rs.table["pval"].fillna(1.0).values <= np.minimum(1.0, 2.0 * p_glob_s) + 1e-12))
+    assert int((rs.table["padj"].fillna(1.0).values[120:170] < 0.05).sum()) >= 35
+

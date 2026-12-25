@@ -14,7 +14,7 @@ Isocline models single-cell cohorts as donor-replicated expression fields over a
 
 - **Normalized, `log1p`, and binary `0/1` resilience:** Automatically recovers exact raw UMI counts from library-normalized (`normalize_total`) and `log1p`-transformed matrices across in-memory and `backed="r"` files (0 false calls on 5x depth shifts), and models strictly binary `0/1` data via pooled monotone isotonic exposures (73.2x fewer depth false calls and +4.3 pp higher recall).
 - **Calibrated high-ICC repeated measures with covariates:** Fits conditional patient random intercepts via Laplace/PQL with unbalanced Woodbury whitening and exact effective between-block degrees of freedom, reducing high-ICC (`r ~ 0.999`) repeated-measures false discoveries with continuous covariates from 10/10 runs (mean 26.5) to 0/10.
-- **Stage-B signed VIF, child-leaf geometry & continuous effective-donor support:** Combines weighted signed VIF with an O(D*G) 1-step Newton leave-one-donor/block-out jackknife, local participation-ratio child-leaf partitioning, and continuous effective-donor scaling, lifting Squair-5 AUCC@500 to 0.2654 (Spearman 0.4918), Schurch 12v12 TPR to 0.7301 (+29.1 pp at 0.0188 FDP), and TMS aging discoveries to 378 while cutting Pancreas 2v6 nulls (4.75 to 2.68, worst 78 to 39) and 20-seed missing-stromal nulls (53.45 to 43.15).
+- **Stage-B signed VIF, child-leaf geometry & continuous effective-donor support:** Combines weighted signed VIF with an O(D*G) 1-step Newton leave-one-donor/block-out jackknife, local participation-ratio child-leaf partitioning, and continuous effective-donor scaling, reaching Squair-5 AUCC@500 0.2651 (Spearman 0.4918), Schurch 12v12 TPR 0.7301 (+29.1 pp at 0.0188 FDP), and 408 TMS aging discoveries while cutting Pancreas 2v6 nulls (4.75 to 2.71, worst 78 to 39) and 20-seed missing-stromal nulls (53.45 to 43.20).
 - **Zero tuning knobs:** Dispersion priors, effective degrees of freedom, unequal-depth shot noise, and unimodal state boundaries are inferred directly from the data.
 - **Self-consistent heavy-tail moderation:** Estimates cross-gene empirical-Bayes priors before applying donor kurtosis deflation consistently to both posterior variance and degrees of freedom, slashing uneven-cohort and random-split false-call tails.
 - **Companion dispersion testing at all scales:** Computes depth-invariant biological variance shifts (`pval_disp`, `padj_disp`) via fused Pass-2 or memory-bounded stratum tiling, lifting equal-mean bimodality recall 2.08x (4/349 real null splits: 0/240 TMS, 0/40 TMS 5x, 0/17 blood/gut, 1/24 missing stromal, 3/28 pancreas).
@@ -51,11 +51,39 @@ Pass `strata_key="cell_type"` for pre-annotated cell types, or `block="patient_i
 
 ---
 
-## Benchmark Summary (v0.8.1 vs v0.9.0)
+## Benchmark Summary (v0.9.0 vs v0.9.1)
 
-Isocline v0.9.0 is a **100% bitwise-exact native systems, memory, and portability release** over v0.8.1 (zero statistical changes; all accuracy and applicable null classes match v0.8.1 identically on the same inputs, with seed invariance N/A because Isocline is deterministic). Every row below was freshly measured side-by-side on v0.8.1 and v0.9.0 in paired fresh OS subprocesses (alternating 3x for timing and memory rows) on identical inputs.
+Isocline v0.9.1 upgrades multi-state `basis="auto"` p-value combination from Bonferroni to **unweighted Simes across all supported states (valid under PRDS)** while preserving `strata_key=`'s existing unweighted Simes combination of donor-clustered `pval_global` and per-type p-values, replaces the small-df `nu/(nu-2)` Stage-B VIF pole with smooth `(nu+2)/nu` (recovering +469 paired Airway calls and slight gains across labelled cohorts), adds bit-continuous cancellation-free `expm1`/`log1p` Firth `delta_D`, tightens Stage-B EM stopping tolerances, and eliminates nested OpenMP thread spawning inside Windows mixed-model workers. Every row below was freshly measured side-by-side in paired fresh OS subprocesses against live v0.9.0 on identical inputs.
+
+### v0.9.1 Accuracy, Power & Null Calibration (Paired Fresh-Process v0.9.0 vs v0.9.1)
+
+| Benchmark | v0.9.0 | v0.9.1 |
+|---|---:|---:|
+| Airway paired bulk (`block=cell`) discoveries | 2741 | 3210 |
+| Airway paired bulk (`~ cell + dex`) discoveries | 2845 | 3319 |
+| Blocked Pancreas seed-3 `strata_key` total FP (28 splits) | 140 | 140 |
+| Blocked Pancreas seed-3 `strata_key` worst FP (28 splits) | 80 | 80 |
+| TMS aging muscle `strata_key` discoveries | 1793 | 1795 |
+| Wilk COVID `strata_key` discoveries | 937 | 939 |
+| Kang `strata_key` (`~ stim + replicate` / `block=`) discoveries | 3681 / 4452 | 3682 / 4459 |
+| Kong IBD `strata_key` discoveries | 270 | 270 |
+| Kong IBD AUCC@500 vs pseudobulk | 0.2402 | 0.2407 |
+| Kong IBD discoveries | 191 | 208 |
+| Wilk COVID AUCC@500 vs pseudobulk | 0.3882 | 0.3900 |
+| TMS aging muscle discoveries | 378 | 408 |
+| TMS 3-age multi-group discoveries (q=2) | 133 | 137 |
+| Muscat raw AUPRC (TPR 0.6167 at 0 FDP) | 0.9383 | 0.9359 |
+| Muscat binary 0/1 TPR at 5% FDR | 0.4967 | 0.5033 |
+| Rare 1%-niche 4x / 2.8x TPR (0-1 FP) | 0.8667 / 0.6000 | 0.8667 / 0.6000 |
+| Unseen 21 Pancreas 2v6 splits worst FP | 37 | 37 |
+| Kong 5x depth binary 0/1 auto (mean / lfsr FP) | 18 / 911 | 18 / 911 |
+| TMS frozen 5-perm null (mean FP) | 3.00 | 3.00 |
+| Schurch 12v12 TPR at 5% FDR | 0.7301 | 0.7301 |
+| Squair-5 AUCC@500 | 0.2654 | 0.2651 |
 
 ### v0.9.0 Systems, Memory & Parity (Paired Fresh-Process v0.8.1 vs v0.9.0)
+
+Isocline v0.9.0 was a **100% bitwise-exact native systems, memory, and portability release** over v0.8.1 (timing and memory rows below ran alternating 3x in fresh OS subprocesses with `VmHWM` peak RSS; High-p 50d x 60cov rejection ran 1x per version).
 
 | Benchmark | v0.8.1 | v0.9.0 |
 |---|---:|---:|
@@ -78,7 +106,7 @@ Isocline v0.9.0 is a **100% bitwise-exact native systems, memory, and portabilit
 
 **Multi-core mixed-model note:** The 4.83x multi-core mixed-model (`block=`) speedup uses `OPENBLAS_NUM_THREADS=1` with `threadpoolctl` installed and OpenMP enabled; single-worker Linux runs stay serial without mutating global BLAS state and gain 2.00x speed with -260.5 MB lower peak RSS (macOS and non-OpenMP wheels run serial without OpenMP).
 
-**Comparison against `dreampy` (v0.2.1):** On matched runs, Isocline beats `dreampy` on Squair-5 (0.2654 vs 0.2417 AUCC@500; 0.4918 vs 0.4722 Spearman), SEQC 613 (0.9273 vs 0.9190 AUROC; 2.0x higher top-200 AUCC), 40–45% asymmetric shifts (2.7% / 1.9% vs 38.5% / 46.7% FDP), and matched 10-seed High-ICC repeated measures (0/10 vs 2/10 runs >0, >18x faster), while `dreampy` achieves higher Schurch 12v12 recall (0.8012 vs 0.7301) at the cost of compositional-shift blowups.
+**Comparison against `dreampy` (v0.2.1):** On matched v0.8.0/v0.9.0 runs, Isocline beats `dreampy` on Squair-5 (0.2654 vs 0.2417 AUCC@500; 0.4918 vs 0.4722 Spearman), SEQC 613 (0.9273 vs 0.9190 AUROC; 2.0x higher top-200 AUCC), 40–45% asymmetric shifts (2.7% / 1.9% vs 38.5% / 46.7% FDP), and matched 10-seed High-ICC repeated measures (0/10 vs 2/10 runs >0, >18x faster), while `dreampy` achieves higher Schurch 12v12 recall (0.8012 vs 0.7301) at the cost of compositional-shift blowups.
 
 ### Prior Release History (v0.7.0 vs v0.8.0)
 
@@ -139,7 +167,7 @@ All v0.7.0 numbers below were measured from one compiled release wheel against l
 | Haber Salmonella gut (sig genes) | 909 | 707 | 8/8 markers; PyDESeq2 prec 31.1% vs 25.0% |
 | Kang IFN-beta PBMC (sig genes) | 3796 | 3729 | 12/12 canonical ISGs |
 | Airway bulk RNA-seq (sig genes) | 3738 | 3738 | 8/8 qPCR markers |
-| TMS aging muscle (sig genes) | 205 | 147 | 78 PyDESeq2-supported (53.1%) |
+| TMS aging muscle (sig genes) | 205 | 147 | 78/147 (53.1% v0.7.0); 236/378 (62.4% v0.8.1/v0.9.0); 253/408 (62.0% v0.9.1) |
 | Kong IBD 12v6 (sig genes) | 854 | 810 | PyDESeq2 prec 92.7% vs 91.8% |
 | Kong CD6 6v6 (sig genes) | 223 | 198 | PyDESeq2 prec 96.0% (190 supported) |
 | TMS pancreas 10x state ARI | 0.8291 | 0.8448 | Higher state recovery (K=6) |
@@ -217,16 +245,16 @@ All v0.7.0 numbers below were measured from one compiled release wheel against l
 - **Dispersion mean-shift coupling:** On equal-CV2 simulations with strong 4x mean shifts at 12v12 donors, mean-variance coupling triggers ~2.5 false dispersion calls out of 119 shifted genes in 15/20 runs (0–1/20 at 6v6).
 - **High-ICC & repeated-measures `block=` calibration:** v0.8.0 eliminates high-ICC (`r ~ 0.999`) repeated-measures false calls with covariates (`0/30` across `~ g`, `~ g + batch`, and `~ g + ph`) and cuts Pancreas 2v6 seed-3 `de(..., block=)` `auto` false calls 814x (1,628 to 2; `lfsr` 0 vs blank in v0.7.0).
 - **Unseen `de(..., block=)` 2v6 splits:** Across 21 unseen Pancreas split seeds (50–70), `~ g` on `24-M-60 + 30-M-4` gives median 0 (worst 37, 8/21 in 30–37 vs worst 15 in v0.7.0; 0/21 `lfsr`) and `21-F-54 + 24-M-60` drops worst 551 to 19 (0/21 above 20); `~ g + weight` gives median 0 (worst 17 and 1, 0/21 above 20 vs 589 in v0.7.0).
-- **Repeated-measures 4v4 `lfsr` tail:** On 12 splits of one 4v4 pancreas pair (`18-F-50, 18-M-52, 21-F-55, 30-M-4`), 10/12 splits give 0 `auto` `lfsr` calls while 2/12 give 87 and 167 (down from 457 and 575 without the LRT SE floor).
+- **Repeated-measures 4v4 `lfsr` & `strata_key` tails:** On 12 splits of one 4v4 pancreas pair (`18-F-50, 18-M-52, 21-F-55, 30-M-4`), 10/12 splits give 0 `auto` `lfsr` calls while 2/12 give 111 and 197 in v0.9.1 (87 and 167 in v0.9.0; down from 457 and 575 without the LRT SE floor). On blocked Pancreas seed-3 `strata_key=` (28 splits), v0.9.1 matches v0.9.0 (140 total, worst 80) while preserving `strata_key=` shared-effect power across all labelled cohorts. Under the `(nu + 2) / nu` small-df VIF factor, simulated 4-pair nulls with one strong shared factor rise from 2 to 5 of 150 runs with a false call.
 - **Planted-effect `bulk(block=)` power vs FDR:** On seeds 9001–9004 (muscle) and 9001–9002 (gut), v0.8.0 finds 2,252 vs 2,708 on muscle (ahead of 1-sample-per-donor 2,111 at 1.0% FDP; FDP 2.55% vs 5.38%) and 1,814 vs 2,125 on gut (vs 1-sample-per-donor 2,398 at 1.4%; FDP 0.49% vs 2.43%); bulk `1 pair + 6 singles` stays at mean 0.28.
 - **`strata_key=` global tail & explicit-`basis` splits:** On 6 fresh gut shuffles with `strata_key=`, `padj` gave 0/6 false calls while unadjusted `pval_global` gave 25 calls in 1/6. On explicit `basis=`, the 2-GMM BIC split can also subdivide heavy-tailed or non-Gaussian clouds while keeping null DE calls at zero.
-- **Other nonzero real-data nulls:** Annotated-type TMS 5-perm drops 120.8 to 92.6 (worst split 463); Wilk 3x depth stays at 5 calls; Kong 6k 20x depth stays at 1; default-path `pval_global` calls occur in 25/125 unrestricted TMS shuffles (326 total, max 137 vs 11/125 and 22 total in v0.7.0) and 9/28 pancreas 2v6 splits (max 79 vs 7/28 max 27 in v0.7.0).
+- **Other nonzero real-data nulls:** Annotated-type TMS 5-perm drops 120.8 to 92.6 (worst split 463); Wilk 3x depth stays at 5 calls; Kong 6k 20x depth stays at 1; default-path `pval_global` calls occur in 25/125 unrestricted TMS shuffles (326 total, max 137 vs 11/125 and 22 total in v0.7.0) and 9/28 pancreas 2v6 splits (max 80 in v0.9.1, 79 in v0.9.0 vs 7/28 max 27 in v0.7.0).
 - **Single-gene & shallow-donor edge nulls:** Across 17 Wilk+Kong perms, 1 borderline gene crosses 0.05 (ENSG00000262372, padj 0.0465); Kong 15k 5x calls CYBA symmetrically; the 3 main non-zero pancreas 2v6 splits pair one 2,133-cell donor with a 51–135-cell donor (1–3 cells in a stratum).
-- **Missing stromal & small-cohort tails:** On Kong 5x depth with stromal cells deleted from controls, mean drops 312.7 to 282.2 (max 2,906); on Wilk 3v3 healthy splits, one subgroup split calls 103 genes while 9/10 sit at 0 to 2.
+- **Missing stromal & small-cohort tails:** On Kong 5x depth with stromal cells deleted from controls (20 original seeds), mean FP is 43.20 (worst 576) in v0.9.1 vs 43.15 (worst 575) in v0.9.0; on Wilk 3v3 healthy splits, one subgroup split calls 103 genes while 9/10 sit at 0 to 2.
 - **Diffuse & opposed-sign clouds:** Across 20 diffuse-vs-tight seeds false calls drop 4.2x (7.20 to 1.70), and D=48 opposed-sign errors drop 4.6x at 3.0 SD (101 to 22); however, 3.0 SD arm-exclusive diffuse clouds rise (3.25 to 10.50), D=12 opposed-sign rises (8 to 13), and 2.0 SD remains open.
-- **Runtime & memory tradeoffs:** v0.9.0 resolves the v0.8.0 `strata_key=` memory overhead via streaming state accumulation (2,957.4 to 888.9 MB on 200d x 20ct x 10k) and accelerates million-cell `log1p`/`normalize_total` UMI recovery 92x–112x via C++ (`umi_rows_c`); on 1M x 20k 30-nnz/cell binary inputs, streaming cuts peak RSS by 203.3 MB (815.2 to 611.9 MB) with a 0.64 s wall tradeoff (1.03 to 1.67 s).
+- **Runtime & memory tradeoffs:** v0.9.0 resolves the v0.8.0 `strata_key=` memory overhead via streaming state accumulation (3,009.7 to 916.9 MB on 200d x 20ct x 10k) and accelerates million-cell `log1p`/`normalize_total` UMI recovery 57.2x–75.6x via C++ (`umi_rows_c`); on 1M x 20k 30-nnz/cell binary inputs, streaming cuts peak RSS by 195.5 MB (796.7 to 601.2 MB) with a 0.42 s wall tradeoff (1.06 to 1.48 s).
 - **Large-atlas scaling notes:** In the batched run, v0.6.1 hit the 1,200 s cap on 500k D=200 K=40 while v0.7.0 took 65.6 s; the 122.3 to 95.7 s pair is a dedicated same-container run (10,043 to 10,047 MB), and smaller-state 1M/2M fixtures sit within 2-run range (bench JSON records spread 0.0 for n < 3 runs).
-- **Open constants & geometry scope:** Legacy Ashman D gates are retired; 10 empirical constants and blocking thresholds (unchanged from v0.8.1) remain honestly tracked. Non-convex manifolds and steep step densities can still split; above 32 donors pairwise Hodge uses an O(D * G) star graph; random-intercept blocking assumes exchangeable correlation.
+- **Open constants & geometry scope:** Legacy Ashman D gates are retired; 11 empirical constants and blocking thresholds (adding the input-sensitive `(nu + 2) / nu` small-df Stage-B VIF factor in v0.9.1; `math_core.py:1643` verified flat on 0.5x/2x sweep) remain honestly tracked. Non-convex manifolds and steep step densities can still split; above 32 donors pairwise Hodge uses an O(D * G) star graph; random-intercept blocking assumes exchangeable correlation.
 
 ---
 
