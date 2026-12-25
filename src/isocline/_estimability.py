@@ -581,6 +581,40 @@ def resolve_stratum_design(
 
     R = Y[:, act_cols]       # (n, p_a)
     A = L_raw[:, act_cols]   # (q, p_a)
+    # Drop pure nuisance columns (A[:, j] == 0) that are exact rational linear combinations
+    # of earlier pure nuisance columns in original column order (e.g. constant-within-stratum batch == Intercept),
+    # preserving the exact column basis and bit-identical p-values across BLAS/Python versions without ever
+    # dropping genuinely distinct near-collinear covariates (e.g. 1 + 2^-48 * t).
+    if R.shape[1] > q:
+        _is_nuis = np.all(A == 0.0, axis=0)
+        if int(np.sum(_is_nuis)) >= 2:
+            _U_all, _ = _col_unit_normalize(R)
+            _tol_chk = math.sqrt(_higham_gamma(max(n, R.shape[1])))
+            _keep = np.ones(R.shape[1], dtype=bool)
+            _Q_nuis = np.empty((n, 0), dtype=np.float64)
+            _kept_nuis_cols: list[int] = []
+            for _j in range(R.shape[1]):
+                if not _is_nuis[_j]:
+                    continue
+                _v = _U_all[:, _j].copy()
+                if _Q_nuis.shape[1] > 0:
+                    _v = _v - _Q_nuis @ (_Q_nuis.T @ _v)
+                    _v = _v - _Q_nuis @ (_Q_nuis.T @ _v)
+                _vn = float(np.linalg.norm(_v))
+                if _vn <= _tol_chk and _kept_nuis_cols:
+                    # Certify exact rational dependence via fraction-free integer Gram-Schmidt (zero tolerance heuristic!)
+                    _cols_f = [[Fraction(float(R[i, c])) for i in range(n)] for c in _kept_nuis_cols]
+                    _, _b_int, _sq_n = _exact_int_orth_basis(_cols_f)
+                    _res_j = _exact_project_out([[Fraction(float(R[i, _j])) for i in range(n)]], _b_int, _sq_n)
+                    if bool(np.all(_res_j == 0.0)):
+                        _keep[_j] = False
+                        continue
+                if _vn > 0.0:
+                    _Q_nuis = np.column_stack([_Q_nuis, _v / _vn])
+                _kept_nuis_cols.append(_j)
+            if not bool(np.all(_keep)):
+                R = R[:, _keep]
+                A = A[:, _keep]
     p_a = R.shape[1]
     if p_a < q:
         return _fail("missing_contrast_column", route="missing")

@@ -2,6 +2,11 @@
 
 All notable changes to Isocline (`isocline`).
 
+## [0.8.1] - 2026-12-24
+
+### Fixed
+- **Cross-BLAS exact nuisance-column pruning in `resolve_stratum_design` (`_estimability.py`):** Prune pure nuisance columns (`A[:, j] == 0`) that are exact rational linear combinations of earlier nuisance columns in original column order (such as a stratum-constant batch covariate equal to the intercept) before QR/SVD reparameterization, eliminating `~1.4e-8` OpenBLAS sign/basis drift on Python 3.10 (`cp310-manylinux`) and reducing `~ batch + arm` vs `~ arm` max p-value drift to `< 1e-13` (`2.54e-14` on Python 3.10, `3.47e-16` on Python 3.12).
+
 ## [0.8.0] - 2026-12-23
 
 ### Added
