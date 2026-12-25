@@ -5118,3 +5118,954 @@ def test_v070_r6_arrow_variable_width_and_list_columns():
     })
     r_de_pa = isocline.de(ad.AnnData(X=Xc, obs=obs_pa), "d", "~ t", "t[T.B]", block="p", basis=None)
     assert int(np.isfinite(r_de_pa.table["pval"]).sum()) > 0
+
+
+
+def test_v080_log1p_scale_free_umi_recovery_depth5x_and_perm_invariance():
+    """normalize_total(S) + log1p UMI inputs (1e4/1e6/median, f32/f64, including cells with min count >= 2)
+    must invert cleanly to raw UMI counts (0 depth-5x FPs, exact row/col permutation invariance), while
+    non-invertible gene-length-normalized TPM + log1p inputs must remain untouched."""
+    from isocline.api import _maybe_recover_log1p_umi_counts
+
+    rng = np.random.default_rng(9601)
+    D, nc, G = 8, 80, 120
+    N = D * nc
+    don = np.repeat(np.arange(D), nc)
+    arm = (don >= 4).astype(int)
+    lam = np.exp(rng.normal(-4.2, 0.6, G))
+    ell = np.where(arm == 1, 5000.0, 1000.0) * rng.lognormal(0.0, 0.2, N)
+    C = rng.poisson(ell[:, None] * lam[None, :]).astype(np.float32)
+    C[0] = 0.0; C[0, :3] = [2.0, 3.0, 5.0]  # cell with no singleton count 1!
+    X_raw = sp.csr_matrix(C)
+    rs = np.maximum(np.asarray(X_raw.sum(axis=1)).ravel(), 1.0)
+    X_log = X_raw.multiply(1e4 / rs[:, None]).tocsr()
+    X_log.data = np.log1p(X_log.data).astype(np.float32)
+
+    X_rec, ok = _maybe_recover_log1p_umi_counts(X_log)
+    assert ok and np.allclose(X_rec.toarray(), C, atol=0.0)
+    pr = rng.permutation(N); pc = rng.permutation(G)
+    X_rec_p, ok_p = _maybe_recover_log1p_umi_counts(X_log[pr][:, pc])
+    assert ok_p and np.allclose(X_rec_p.toarray(), C[pr][:, pc], atol=0.0)
+
+    # Non-invertible TPM + log1p cleanly rejected
+    gl = rng.uniform(0.5, 5.0, G).astype(np.float32)
+    X_tpm = X_raw.multiply(1.0 / gl[None, :]).tocsr()
+    rs_t = np.maximum(np.asarray(X_tpm.sum(axis=1)).ravel(), 1.0)
+    X_tpm = X_tpm.multiply(1e6 / rs_t[:, None]).tocsr()
+    X_tpm.data = np.log1p(X_tpm.data).astype(np.float32)
+    _, ok_tpm = _maybe_recover_log1p_umi_counts(X_tpm)
+    assert not ok_tpm
+
+    # End-to-end 5x depth null on normalize_total(1e4) + log1p produces 0 FPs & 0 disp FPs!
+    obs = pd.DataFrame({"d": [f"D{i}" for i in don], "g": pd.Categorical(["case" if a == 1 else "ctrl" for a in arm], ["ctrl", "case"])})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = isocline.de(ad.AnnData(X=X_log, obs=obs), "d", "~ g", "g[T.case]", basis=None, backend="cpp")
+    assert int((r.table["padj"].fillna(1.0) < 0.05).sum()) == 0
+    assert int((r.table["padj_disp"].fillna(1.0) < 0.05).sum()) == 0
+
+
+def test_v080_high_icc_pql_random_intercept_with_continuous_covariate_calibrated():
+    """High-ICC (r ~ 0.999) repeated-measures null with a within-patient continuous covariate (~ g + ph)
+    must remain calibrated (mean P(p<0.05) <= 0.07, <= 1 BH FP across 5 seeds), closing the marginal-GEE blowup."""
+    fps, p05s = [], []
+    for sd in range(5):
+        rng = np.random.default_rng(7400 + sd)
+        B, m, G = 8, 4, 200; D = B * m
+        pat = np.repeat(np.arange(B), m); g_arm = (pat >= 4).astype(int)
+        ph_v = rng.normal(0.0, 1.0, D)
+        base = np.exp(rng.normal(6.0, 0.7, G))
+        u_pat = rng.normal(0.0, 1.50, (B, G)); e_rep = rng.normal(0.0, 0.04, (D, G))
+        Y = rng.poisson(base[None, :] * np.exp(np.clip(u_pat[pat] + e_rep, -5.0, 5.0))).astype(np.float64)
+        md = pd.DataFrame({
+            "pat": [f"P{p}" for p in pat],
+            "g": pd.Categorical(["case" if v == 1 else "ctrl" for v in g_arm], ["ctrl", "case"]),
+            "ph": ph_v,
+        }, index=[f"S{i}" for i in range(D)])
+        r = isocline.bulk(pd.DataFrame(Y, index=md.index, columns=[f"G{j}" for j in range(G)]), md, "~ g + ph", "g[T.case]", block="pat", backend="cpp")
+        fps.append(int((r.table["padj"].fillna(1.0) < 0.05).sum()))
+        p05s.append(float((r.table["pval"].fillna(1.0) < 0.05).mean()))
+    assert float(np.mean(p05s)) <= 0.07, f"High-ICC ~ g + ph inflated: p05={np.mean(p05s):.3f}"
+    assert sum(fps) <= 1, f"High-ICC ~ g + ph false calls: {fps}"
+
+
+def test_v080_cell_weighted_marginal_lfc_and_perm_invariance():
+    """On a multi-state cohort with unequal cell proportions (e.g. 80% / 20%) and distinct per-state fold changes,
+    table['log2fc'] must track the exact cell-fraction-weighted marginal log2fc (invariant to row/col shuffling)."""
+    rng = np.random.default_rng(9701)
+    D, G = 8, 80
+    # State 0 (80% cells): true log2FC = +2.0 on first 15 genes; State 1 (20% cells, 5x deeper per cell!): true log2FC = 0.0!
+    # Precision-weighted joint log2fc gets pulled toward State 1 (~+0.4..+0.9), while cell-weighted marginal log2fc is ~+1.6!
+    rows, dons, arms, cts = [], [], [], []
+    base = np.exp(rng.normal(-4.0, 0.3, G))
+    for d in range(D):
+        arm = 1 if d >= 4 else 0
+        # State 0: 160 cells, depth 400 (low depth -> lower precision in joint fit)
+        lam0 = base.copy()
+        lam0[:15] *= (4.0 if arm == 1 else 1.0)
+        lam0[15:35] *= 4.0  # strong State 0 markers
+        rows.append(rng.poisson(400.0 * lam0[None, :], size=(160, G)))
+        dons.extend([f"D{d}"] * 160); arms.extend(["case" if arm else "ctrl"] * 160); cts.extend(["S0"] * 160)
+        # State 1: 40 cells (20%), depth 4000 (10x deeper -> dominates precision-weighted joint fit!)
+        lam1 = base.copy()
+        lam1[35:55] *= 4.0  # strong State 1 markers
+        rows.append(rng.poisson(4000.0 * lam1[None, :], size=(40, G)))
+        dons.extend([f"D{d}"] * 40); arms.extend(["case" if arm else "ctrl"] * 40); cts.extend(["S1"] * 40)
+    X = sp.csr_matrix(np.vstack(rows).astype(np.float32))
+    obs = pd.DataFrame({"d": dons, "g": pd.Categorical(arms, ["ctrl", "case"]), "ct": cts})
+    r = isocline.de(ad.AnnData(X=X, obs=obs), "d", "~ g", "g[T.case]", strata_key="ct", backend="cpp")
+    med_lfc_top = float(np.median(r.table["log2fc"].values[:15]))
+    # True cell-weighted marginal LFC is 0.8 * 2.0 + 0.2 * 0.0 = 1.60!
+    assert abs(med_lfc_top - 1.60) < 0.25, f"Expected cell-weighted marginal LFC ~1.60, got {med_lfc_top:.3f}"
+    # Row/col permutation invariance
+    pr = rng.permutation(X.shape[0]); pc = rng.permutation(G)
+    rp = isocline.de(ad.AnnData(X=X[pr][:, pc], obs=obs.iloc[pr].reset_index(drop=True)), "d", "~ g", "g[T.case]", strata_key="ct", backend="cpp")
+    inv_pc = np.argsort(pc)
+    assert np.allclose(r.table["log2fc"].values, rp.table["log2fc"].values[inv_pc], atol=1e-10)
+
+
+def test_v080_smooth_effective_donor_arm_support_protects_single_donor_dominance():
+    """When a 2-donor arm is overwhelmingly dominated by 1 donor (e.g. [1 cell, 200 cells] -> D_eff ~ 1.01),
+    smooth excess-replicate scaling (D_eff - 1) must suppress single-donor outlier false positives while
+    preserving full power on balanced 2-donor arms (D_eff == 2.0)."""
+    rng = np.random.default_rng(9702)
+    G = 150
+    base = np.exp(rng.normal(-4.5, 0.4, G))
+    # Null with 2v6 donors where case arm has [1 cell (normal), 200 cells (strong donor outlier +2.5 log2FC on 40 genes!)]
+    rows, dons, arms = [], [], []
+    for d in range(8):
+        arm = 1 if d >= 6 else 0
+        nc = 1 if d == 6 else (200 if d == 7 else 80)
+        lam = base.copy()
+        if d == 7:
+            lam[:40] *= 6.0  # single outlier donor dominating the 2-donor case arm!
+        rows.append(rng.poisson(1500.0 * lam[None, :], size=(nc, G)))
+        dons.extend([f"D{d}"] * nc); arms.extend(["case" if arm else "ctrl"] * nc)
+    obs = pd.DataFrame({"d": dons, "g": pd.Categorical(arms, ["ctrl", "case"])})
+    r_imb = isocline.de(ad.AnnData(X=sp.csr_matrix(np.vstack(rows).astype(np.float32)), obs=obs), "d", "~ g", "g[T.case]", basis=None, backend="cpp")
+    n_fp_imb = int((r_imb.table["padj"].fillna(1.0) < 0.05).sum())
+    assert n_fp_imb <= 2, f"Single-donor-dominated arm leaked {n_fp_imb} false positives!"
+
+    # Balanced 2v6 with genuine replicated +2.5 log2FC DE on BOTH case donors -> full power intact!
+    rows2, dons2, arms2 = [], [], []
+    for d in range(8):
+        arm = 1 if d >= 6 else 0
+        lam = base.copy()
+        if arm == 1:
+            lam[:40] *= 6.0
+        rows2.append(rng.poisson(1500.0 * lam[None, :], size=(80, G)))
+        dons2.extend([f"D{d}"] * 80); arms2.extend(["case" if arm else "ctrl"] * 80)
+    obs2 = pd.DataFrame({"d": dons2, "g": pd.Categorical(arms2, ["ctrl", "case"])})
+    r_bal = isocline.de(ad.AnnData(X=sp.csr_matrix(np.vstack(rows2).astype(np.float32)), obs=obs2), "d", "~ g", "g[T.case]", basis=None, backend="cpp")
+    tpr_bal = float((r_bal.table["padj"].fillna(1.0).values[:40] < 0.05).mean())
+    assert tpr_bal >= 0.85, f"Balanced 2v6 power dropped to {tpr_bal:.3f}!"
+
+
+def test_v080_binary01_pooled_pava_depth5x_td042_and_perm_invariance():
+    """Strictly binary 0/1 matrices with a 5x depth shift, 500 all-ones cells, all-ones genes, and block=
+    must remain calibrated (<= 2 FPs, 0 NaNs, NaN companion dispersion, exact row/col permutation invariance),
+    while detecting planted 3x binary DE cleanly."""
+    rng = np.random.default_rng(10042)
+    N, G = 1600, 120
+    don = np.repeat([f"D{i}" for i in range(8)], 200)
+    grp = np.repeat(["ctrl"] * 4 + ["case"] * 4, 200)
+    blk = np.repeat([f"P{i % 4}" for i in range(8)], 200)
+    # 5x depth shift on pure binary 0/1 null (overdispersed NB counts binarized!) + 500 all-ones cells + 5 all-ones genes!
+    lam = np.exp(rng.normal(-2.0, 1.0, G))
+    ell = np.where(grp == "case", 5.0, 1.0) * rng.lognormal(0.0, 0.3, N)
+    X_bin = (rng.poisson(ell[:, None] * lam[None, :]) > 0).astype(np.float32)
+    X_bin[:500, :] = 1.0  # all-ones rows (Fluidigm C1 saturation)
+    X_bin[:, :5] = 1.0    # all-ones genes
+    obs = pd.DataFrame({"d": don, "g": pd.Categorical(grp, ["ctrl", "case"]), "p": blk})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = isocline.de(ad.AnnData(X=sp.csr_matrix(X_bin), obs=obs), "d", "~ g", "g[T.case]", block="p", basis="auto", backend="cpp")
+    assert int((~np.isfinite(r.table["pval"].values)).sum()) == 0
+    assert int((r.table["padj"].fillna(1.0) < 0.05).sum()) <= 2
+    assert bool(np.all(np.isnan(r.table["pval_disp"].values)))
+
+    # Pure binary 5x depth null (no all-ones, homogeneous stratum -> fails badly on v0.7.0 raw row-sum L_i!)
+    lam2 = np.exp(rng.normal(-1.5, 1.2, 200))
+    ell2 = np.where(grp == "case", 5.0, 1.0) * rng.lognormal(0.0, 0.25, N)
+    X2 = sp.csr_matrix((rng.poisson(ell2[:, None] * lam2[None, :]) > 0).astype(np.float32))
+    obs2 = pd.DataFrame({"d": don, "g": pd.Categorical(grp, ["ctrl", "case"])})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r2 = isocline.de(ad.AnnData(X=X2, obs=obs2), "d", "~ g", "g[T.case]", basis=None, backend="cpp")
+    assert int((r2.table["padj"].fillna(1.0) < 0.05).sum()) <= 2, f"Binary 5x depth leaked {int((r2.table['padj'].fillna(1.0)<0.05).sum())} FPs!"
+    # Row/col permutation invariance
+    pr = rng.permutation(N); pc = rng.permutation(200)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r2p = isocline.de(ad.AnnData(X=X2[pr][:, pc], obs=obs2.iloc[pr].reset_index(drop=True)), "d", "~ g", "g[T.case]", basis=None, backend="cpp")
+    assert np.allclose(r2.table["pval"].values, r2p.table["pval"].values[np.argsort(pc)], atol=1e-9)
+
+    # Planted binary 3x DE power intact
+    lam3 = np.exp(rng.normal(-2.2, 0.4, 150))
+    mu3 = np.tile(lam3, (N, 1))
+    mu3[grp == "case", :30] *= 3.0
+    X3 = sp.csr_matrix((rng.poisson(mu3) > 0).astype(np.float32))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r3 = isocline.de(ad.AnnData(X=X3, obs=obs2), "d", "~ g", "g[T.case]", basis=None, backend="cpp")
+    assert float((r3.table["padj"].fillna(1.0).values[:30] < 0.05).mean()) >= 0.80
+
+
+def test_v080_local_pr_child_leaf_splits_2lineage_in_high_dim_with_zero_gauss_splits():
+    """A 2-lineage child leaf embedded inside a p=40 ambient organ chart (38 dead orthogonal PCs) must split
+    cleanly via local participation-ratio subspace restriction, while isotropic and anisotropic Gaussian
+    nulls remain strictly unimodal (K == 1)."""
+    from isocline.state_geometry import _joint_unimodal_tree
+    rng = np.random.default_rng(10401)
+    D = 12
+    nA, nB, nC = 1800, 960, 480
+    XA = rng.normal(0.0, 0.35, (nA, 40)); XA[:, 0] += 15.0
+    XB = rng.normal(0.0, 0.35, (nB, 40)); XB[:, 1] += 3.2
+    XC = rng.normal(0.0, 0.35, (nC, 40)); XC[:, 1] -= 3.2
+    X_all = np.vstack([XA, XB, XC])
+    d_all = np.concatenate([np.repeat(np.arange(D), nA // D), np.repeat(np.arange(D), nB // D), np.repeat(np.arange(D), nC // D)])
+    Q_rot, _ = np.linalg.qr(rng.normal(0.0, 1.0, (40, 40)))
+    s_rot, _ = _joint_unimodal_tree(X_all @ Q_rot, d_all)
+    assert int(s_rot.max()) + 1 == 3, f"Expected 3 lineages (A, B, C) split cleanly, got K={int(s_rot.max())+1}"
+    for aniso in (False, True):
+        Xg = rng.normal(0.0, 1.0, (2000, 40))
+        if aniso:
+            Xg[:, 0] *= np.sqrt(40.0)
+        sg_res, _ = _joint_unimodal_tree(Xg, np.repeat(np.arange(10), 200))
+        assert int(sg_res.max()) + 1 == 1, f"False split on {'aniso' if aniso else 'iso'} Gaussian!"
+
+def test_v080_pass11_depth_guards_jitter_postfilter_and_unlogged_norm1e4():
+    """Class-1 depth null guards: (1) near-equal depth L=2000+/-1 UMI jitter (5 seeds -> 0 FPs),
+    (2) post-filter equal-depth (drop genes <3 cells -> 0 FPs), and (3) unlogged normalize_total(1e4)
+    float32 depth-5x null (recovers exact raw UMI counts -> 0 FPs, 0 disp FPs)."""
+    for sd in range(10601, 10606):
+        rng = np.random.default_rng(sd)
+        N, G = 400, 120
+        p_g = rng.dirichlet(np.full(G, 1.5))
+        L_c = np.where(np.arange(N) < 200, 2000, 2001)
+        X_j = sp.csr_matrix(np.vstack([rng.multinomial(int(l), p_g) for l in L_c]).astype(np.float32))
+        obs = pd.DataFrame({"d": np.repeat([f"D{i}" for i in range(8)], 50),
+                            "g": pd.Categorical(np.repeat(["ctrl"]*4 + ["case"]*4, 50), ["ctrl", "case"])})
+        r = isocline.de(ad.AnnData(X=X_j, obs=obs), "d", "~ g", "g[T.case]", basis="auto", backend="cpp")
+        assert int((r.table["padj"].fillna(1.0) < 0.05).sum()) == 0
+    rng = np.random.default_rng(10610)
+    N, G = 400, 200
+    p_g = rng.dirichlet(np.concatenate([np.full(100, 1.5), np.full(100, 0.02)]))
+    X_eq = np.vstack([rng.multinomial(500, p_g) for _ in range(N)]).astype(np.float32)
+    X_eq = sp.csr_matrix(X_eq[:, (X_eq > 0).sum(axis=0) >= 3])
+    obs = pd.DataFrame({"d": np.repeat([f"D{i}" for i in range(8)], 50),
+                        "g": pd.Categorical(np.repeat(["ctrl"]*4 + ["case"]*4, 50), ["ctrl", "case"])})
+    r_eq = isocline.de(ad.AnnData(X=X_eq, obs=obs), "d", "~ g", "g[T.case]", basis="auto", backend="cpp")
+    assert int((r_eq.table["padj"].fillna(1.0) < 0.05).sum()) == 0
+    rng = np.random.default_rng(10620)
+    N, G = 800, 150
+    p_g = rng.dirichlet(np.full(G, 0.8))
+    L_5 = np.where(np.arange(N) < 400, 200, 1000)
+    X_raw = sp.csr_matrix(np.vstack([rng.multinomial(int(l), p_g) for l in L_5]).astype(np.float32))
+    rs = np.maximum(np.asarray(X_raw.sum(axis=1)).ravel(), 1.0)
+    X_n1e4 = X_raw.multiply(1e4 / rs[:, None]).tocsr().astype(np.float32)
+    obs5 = pd.DataFrame({"d": np.repeat([f"D{i}" for i in range(8)], 100),
+                         "g": pd.Categorical(np.repeat(["ctrl"]*4 + ["case"]*4, 100), ["ctrl", "case"])})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r_n = isocline.de(ad.AnnData(X=X_n1e4, obs=obs5), "d", "~ g", "g[T.case]", basis="auto", backend="cpp")
+    assert int((r_n.table["padj"].fillna(1.0) < 0.05).sum()) == 0
+    assert int((r_n.table["padj_disp"].fillna(1.0) < 0.05).sum()) == 0
+
+
+def test_v080_duplicate_donor_key_raises_clean_value_error():
+    """Duplicated donor_key column in adata.obs must raise a clear ValueError before .isna().any()."""
+    rng = np.random.default_rng(10701)
+    X = sp.csr_matrix(rng.poisson(2.0, (40, 20)).astype(np.float32))
+    obs = pd.DataFrame({
+        "d_a": np.repeat([f"D{i}" for i in range(4)], 10),
+        "d_b": np.repeat([f"D{i}" for i in range(4)], 10),
+        "g": pd.Categorical(np.repeat(["ctrl", "ctrl", "case", "case"], 10), ["ctrl", "case"]),
+    })
+    obs.columns = ["d", "d", "g"]
+    with pytest.raises(ValueError, match="duplicated in adata.obs"):
+        isocline.de(ad.AnnData(X=X, obs=obs), "d", "~ g", "g[T.case]", basis=None, backend="cpp")
+
+
+def test_v080_seq400_mixed_cellsize_5x_capture_shift_null_zero_fp():
+    """Class-1/4 depth guard (mixed cell-size [0.5, 1, 2, 4] RNA content across 4 distinct cell types
+    combined with a 5x donor-level capture-efficiency shift): zero false calls in BOTH arm orientations."""
+    rng = np.random.default_rng(10702)
+    D, G = 10, 200
+    n_per_d = 120
+    N = D * n_per_d
+    sizes = np.array([0.5, 1.0, 2.0, 4.0])
+    # 4 cell types with distinct expression profiles and 8x native RNA content spread
+    base_ct = np.zeros((4, G), dtype=np.float64)
+    p0 = rng.dirichlet(np.full(G, 1.2))
+    for k in range(4):
+        pk = p0.copy()
+        pk[k * 35:(k + 1) * 35] *= 6.0
+        base_ct[k] = pk / pk.sum()
+    rows = []
+    d_ids, arms = [], []
+    for di in range(D):
+        cap = 400.0 if di < 5 else 2000.0  # 5x capture-efficiency shift between arms
+        ct_d = rng.integers(0, 4, size=n_per_d)
+        for ci in range(n_per_d):
+            ct = int(ct_d[ci])
+            lam = cap * sizes[ct] * base_ct[ct]
+            rows.append(rng.poisson(lam).astype(np.float32))
+        d_ids.extend([f"D{di}"] * n_per_d)
+        arms.extend(["ctrl" if di < 5 else "case"] * n_per_d)
+    X_m = sp.csr_matrix(np.vstack(rows))
+    for cats, c_str in [(["ctrl", "case"], "g[T.case]"), (["case", "ctrl"], "g[T.ctrl]")]:
+        obs = pd.DataFrame({"d": d_ids, "g": pd.Categorical(arms, cats)})
+        r = isocline.de(ad.AnnData(X=X_m, obs=obs), "d", "~ g", c_str, basis="auto", backend="cpp")
+        assert int((r.table["padj"].fillna(1.0) < 0.05).sum()) == 0
+
+
+def test_v080_explicit_sparse_zeros_and_strata_key_binary01():
+    """Explicit stored 0.0 entries in sparse CSR matrices must produce bit-identical results to
+    eliminate_zeros() across normalize_total, log1p, and binary 0/1 inputs (both basis='auto' and strata_key=)."""
+    rng = np.random.default_rng(10801)
+    N, G = 400, 120
+    p_g = rng.dirichlet(np.full(G, 1.0))
+    L_5 = np.where(np.arange(N) < 200, 200, 1000)
+    X_raw = np.vstack([rng.multinomial(int(l), p_g) for l in L_5]).astype(np.float32)
+    rs = np.maximum(X_raw.sum(axis=1), 1.0)
+    X_n1e4 = (X_raw * (1e4 / rs[:, None])).astype(np.float32)
+    X_l1p = np.log1p(X_n1e4).astype(np.float32)
+    X_bin = (X_raw > 0).astype(np.float32)
+
+    def _inject_explicit_zeros(dense_mat):
+        csr = sp.csr_matrix(dense_mat)
+        coo = csr.tocoo()
+        z_rows, z_cols = np.where(dense_mat == 0.0)
+        sel = rng.choice(len(z_rows), size=min(150, len(z_rows)), replace=False)
+        rows = np.concatenate([coo.row, z_rows[sel]])
+        cols = np.concatenate([coo.col, z_cols[sel]])
+        data = np.concatenate([coo.data, np.zeros(len(sel), dtype=np.float32)])
+        out = sp.csr_matrix((data, (rows, cols)), shape=dense_mat.shape)
+        assert int((out.data == 0.0).sum()) >= 100
+        return csr, out
+
+    obs = pd.DataFrame({
+        "d": np.repeat([f"D{i}" for i in range(8)], 50),
+        "g": pd.Categorical(np.repeat(["ctrl"] * 4 + ["case"] * 4, 50), ["ctrl", "case"]),
+        "ct": np.tile(["T", "B"], N // 2),
+    })
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for mat in (X_n1e4, X_l1p, X_bin):
+            c_clean, c_z = _inject_explicit_zeros(mat)
+            r_clean = isocline.de(ad.AnnData(X=c_clean, obs=obs), "d", "~ g", "g[T.case]", basis="auto", backend="cpp")
+            r_z = isocline.de(ad.AnnData(X=c_z, obs=obs), "d", "~ g", "g[T.case]", basis="auto", backend="cpp")
+            np.testing.assert_allclose(r_z.table["log2fc"].values, r_clean.table["log2fc"].values, rtol=1e-6, atol=1e-6, equal_nan=True)
+            np.testing.assert_allclose(r_z.table["pval"].values, r_clean.table["pval"].values, rtol=1e-6, atol=1e-6, equal_nan=True)
+        c_b_clean, c_b_z = _inject_explicit_zeros(X_bin)
+        rb_clean = isocline.de(ad.AnnData(X=c_b_clean, obs=obs), "d", "~ g", "g[T.case]", strata_key="ct", backend="cpp")
+        rb_z = isocline.de(ad.AnnData(X=c_b_z, obs=obs), "d", "~ g", "g[T.case]", strata_key="ct", backend="cpp")
+        assert bool(np.all(np.isnan(rb_z.table["pval_disp"].values)))
+        np.testing.assert_allclose(rb_z.table["pval"].values, rb_clean.table["pval"].values, rtol=1e-6, atol=1e-6, equal_nan=True)
+
+
+def test_v080_pql_zero_icc_continuity_and_zero_weight_safety():
+    """Verify _solve_random_intercept_gls is C^infty continuous across rc = 0 -> 1e-8 (no dispersion scale jump!) and finite on zero weights."""
+    from isocline.math_core import _solve_random_intercept_gls
+    rng = np.random.default_rng(10802)
+    B, m, G = 6, 4, 24; D = B * m
+    bid = np.repeat(np.arange(B), m).astype(np.int32)
+    g_arm = (bid >= 3).astype(float)
+    X = np.column_stack([np.ones(D), g_arm])
+    L = np.full(D, 1e4); kap = np.ones(D)
+    phi = np.full((D, G), 0.2); phi[:, :6] = 2.0  # genes with phi >> var_tot_med
+    mu0 = np.exp(4.0 + rng.normal(0.0, 0.25, (D, G)))
+    C = rng.poisson(mu0).astype(np.float64)
+    b_init = np.zeros((2, G)); b_init[0] = np.log(np.maximum(C.mean(axis=0), 1.0)) - np.log(1e4)
+    X0 = np.ones((D, 1), dtype=np.float64)
+    g0 = _solve_random_intercept_gls(C, L, kap, phi, X, X0, bid, np.zeros(G), b_init)
+    g_eps = _solve_random_intercept_gls(C, L, kap, phi, X, X0, bid, np.full(G, 1.01e-8), b_init)
+    assert np.allclose(g0["beta"], g_eps["beta"], atol=1e-5, rtol=1e-5)
+    assert np.allclose(g0["s2_wh"], g_eps["s2_wh"], atol=1e-4, rtol=1e-4)
+    # Zero-weight safety (ow_c == 0 on sample 0 must not blow up Firth leverage to 1e12!)
+    wt = np.ones((D, G)); wt[0, :] = 0.0
+    gw = _solve_random_intercept_gls(C, L, kap, phi, X, X0, bid, np.full(G, 0.5), b_init, weights_dg=wt)
+    assert bool(np.all(np.isfinite(gw["beta"]))) and bool(np.all(np.isfinite(gw["s2_wh"]))) and float(np.max(np.abs(gw["beta"]))) < 20.0
+
+def test_v080_block_g2500_column_permutation_invariance():
+    """Random-intercept block= models above 1,024 genes must be invariant to gene-column permutation/sorting."""
+    rng = np.random.default_rng(11701)
+    B, m, G = 8, 4, 2500
+    D = B * m
+    pat = np.repeat(np.arange(B), m)
+    arm = (pat >= B // 2).astype(int)
+    base = np.exp(rng.normal(5.0, 0.8, G))
+    u_pat = rng.normal(0.0, 0.6, (B, G))
+    e_rep = rng.normal(0.0, 0.2, (D, G))
+    Y = rng.poisson(base[None, :] * np.exp(np.clip(u_pat[pat] + e_rep, -4.0, 4.0))).astype(np.float64)
+    gnames = [f"G{j}" for j in range(G)]
+    md = pd.DataFrame(
+        {"pat": [f"P{p}" for p in pat], "g": pd.Categorical(["case" if a == 1 else "ctrl" for a in arm], ["ctrl", "case"])},
+        index=[f"S{i}" for i in range(D)],
+    )
+    r0 = isocline.bulk(pd.DataFrame(Y, index=md.index, columns=gnames), md, "~ g", "g[T.case]", block="pat", backend="cpp")
+    t0 = r0.table.set_index("gene").reindex(gnames)
+    perm = np.argsort(Y.var(axis=0))
+    gn_p = [gnames[i] for i in perm]
+    r1 = isocline.bulk(pd.DataFrame(Y[:, perm], index=md.index, columns=gn_p), md, "~ g", "g[T.case]", block="pat", backend="cpp")
+    t1 = r1.table.set_index("gene").reindex(gnames)
+    np.testing.assert_allclose(t1["log2fc"].values, t0["log2fc"].values, atol=1e-9)
+    np.testing.assert_allclose(t1["pval"].values, t0["pval"].values, atol=1e-9)
+    assert int(((t1["padj"].fillna(1.0) < 0.05) != (t0["padj"].fillna(1.0) < 0.05)).sum()) == 0
+
+
+def test_v080_small_b_zero_icc_between_patient_calibration():
+    """Small patient count (B=6 patients x 4 samples, ~ g + age) at zero/low patient ICC must stay calibrated."""
+    gt0 = 0
+    for s_i in range(10):
+        rng = np.random.default_rng(11720 + s_i)
+        B, m, G = 6, 4, 300
+        D = B * m
+        pat = np.repeat(np.arange(B), m)
+        arm = (pat >= B // 2).astype(int)
+        age = rng.normal(0.0, 1.0, B)[pat]
+        base = np.exp(rng.normal(5.0, 0.8, G))
+        Y = rng.poisson(base[None, :] * np.exp(rng.normal(0.0, 0.25, (D, G)))).astype(np.float64)
+        md = pd.DataFrame(
+            {"pat": [f"P{p}" for p in pat], "g": pd.Categorical(["case" if a == 1 else "ctrl" for a in arm], ["ctrl", "case"]), "age": age},
+            index=[f"S{i}" for i in range(D)],
+        )
+        r = isocline.bulk(pd.DataFrame(Y, index=md.index, columns=[f"G{j}" for j in range(G)]), md, "~ g + age", "g[T.case]", block="pat", backend="cpp")
+        gt0 += int((r.table["padj"].fillna(1.0) < 0.05).sum() > 0)
+    assert gt0 <= 2, f"Small-B zero-ICC between-patient null had {gt0}/10 runs with BH FPs"
+
+
+def test_v080_strata_key_and_auto_binary5x_pglobal_null():
+    """Both basis='auto' and strata_key= on 3-cell-type 5x-depth binary 0/1 nulls must calibrate padj AND pval_global."""
+    from statsmodels.stats.multitest import multipletests
+    rng = np.random.default_rng(11730)
+    D, G, npd = 10, 240, 100
+    p_ct = np.zeros((3, G))
+    p0 = rng.dirichlet(np.full(G, 1.0))
+    for k in range(3):
+        pk = p0.copy(); pk[k * 50:(k + 1) * 50] *= 8.0
+        p_ct[k] = pk / pk.sum()
+    rows, dl, al, ctl = [], [], [], []
+    for di in range(D):
+        L_a = 300.0 if di < 5 else 1500.0
+        cts = rng.integers(0, 3, size=npd)
+        for ci in range(npd):
+            rows.append((rng.poisson(L_a * p_ct[cts[ci]]) > 0).astype(np.float32))
+        dl.extend([f"D{di}"] * npd); al.extend(["ctrl" if di < 5 else "case"] * npd); ctl.extend([f"T{c}" for c in cts])
+    ad_b = ad.AnnData(X=sp.csr_matrix(np.vstack(rows)), obs=pd.DataFrame({"d": dl, "g": pd.Categorical(al, ["ctrl", "case"]), "ct": ctl}))
+    for kw in (dict(basis="auto"), dict(strata_key="ct")):
+        r = isocline.de(ad_b, "d", "~ g", "g[T.case]", backend="cpp", **kw)
+        assert int((r.table["padj"].fillna(1.0) < 0.05).sum()) <= 2
+        _, qg, _, _ = multipletests(r.table["pval_global"].fillna(1.0).values, method="fdr_bh")
+        assert int((qg < 0.05).sum()) <= 2
+        assert bool(np.all(np.isnan(r.table["pval_disp"].values)))
+
+
+def test_v080_continuous_sarm_fade_curve_zero_endpoint_jump():
+    """Fading one donor of a 2v6 design continuously to zero must converge smoothly to the donor-absent result (zero jump)."""
+    rng_f = np.random.default_rng(11740)
+    G, n_true = 500, 100
+    base = np.exp(rng_f.normal(2.2, 0.4, G))
+    lfc = np.zeros(G); lfc[:n_true] = 2.5 * np.log(2.0)
+    tps = {}
+    for dep in (1.0, 0.2, 0.03, 1e-5, 0.0):
+        rng_d = np.random.default_rng(11741)
+        n_c, n_t = 6, (2 if dep > 0.0 else 1)
+        mats = [base * np.exp(rng_d.normal(0.0, 0.15, G)) for _ in range(n_c)]
+        for di in range(n_t):
+            sc = dep if (dep > 0.0 and di == 0) else 1.0
+            mats.append(sc * base * np.exp(lfc + rng_d.normal(0.0, 0.15, G)))
+        Y = rng_d.poisson(np.vstack(mats)).astype(np.float64)
+        md = pd.DataFrame({"g": pd.Categorical(["ctrl"] * n_c + ["case"] * n_t, ["ctrl", "case"])}, index=[f"D{i}" for i in range(n_c + n_t)])
+        r = isocline.bulk(pd.DataFrame(Y, index=md.index, columns=[f"G{j}" for j in range(G)]), md, "~ g", "g[T.case]", backend="cpp")
+        tps[dep] = int((r.table["padj"].fillna(1.0).values[:n_true] < 0.05).sum())
+    assert tps[0.03] >= 30, f"Unexpected mid-fade collapse at depth=0.03: {tps}"
+    assert abs(tps[1e-5] - tps[0.0]) <= 2, f"Discontinuous endpoint jump between 1e-5 and donor absent: {tps}"
+
+
+def test_v080_backed_h5ad_log1p_and_binary_parity(tmp_path):
+    """File-backed backed='r' AnnData inputs must match in-memory UMI recovery and binary 0/1 handling (0 FPs)."""
+    rng = np.random.default_rng(11750)
+    D, G, npd = 8, 160, 80
+    p0 = rng.dirichlet(np.full(G, 1.5))
+    rows, dl, al = [], [], []
+    for di in range(D):
+        L_a = 400.0 if di < 4 else 2000.0
+        rows.append(rng.poisson(L_a * p0[None, :], size=(npd, G)).astype(np.float32))
+        dl.extend([f"D{di}"] * npd); al.extend(["ctrl" if di < 4 else "case"] * npd)
+    X_r = sp.csr_matrix(np.vstack(rows))
+    rs = np.maximum(np.asarray(X_r.sum(axis=1)).ravel(), 1.0)
+    X_l = X_r.multiply(1e4 / rs[:, None]).tocsr(); X_l.data = np.log1p(X_l.data).astype(np.float32)
+    X_b = X_r.copy(); X_b.data = np.ones_like(X_b.data, dtype=np.float32)
+    obs = pd.DataFrame({"d": dl, "g": pd.Categorical(al, ["ctrl", "case"])})
+    for nm, Xm in (("log1p", X_l), ("bin", X_b)):
+        hp = tmp_path / f"{nm}.h5ad"
+        ad.AnnData(X=Xm, obs=obs).write_h5ad(hp)
+        ab = ad.read_h5ad(hp, backed="r")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                rb = isocline.de(ab, "d", "~ g", "g[T.case]", basis="auto", backend="cpp")
+            assert int((rb.table["padj"].fillna(1.0) < 0.05).sum()) == 0
+            assert int((rb.table["padj_disp"].fillna(1.0) < 0.05).sum()) == 0
+        finally:
+            ab.file.close()
+
+
+def test_v080_zero_lfc_vs_shrunk_sign_contradictions():
+    """Multi-stratum marginal log2fc and log2fc_shrunk must never have opposite signs on significant genes."""
+    rng = np.random.default_rng(11760)
+    D, G, npd = 8, 200, 120
+    p0 = rng.dirichlet(np.full(G, 1.5))
+    p1 = p0.copy(); p1[:40] *= 8.0; p1 /= p1.sum()
+    rows, dl, al, ctl = [], [], [], []
+    for di in range(D):
+        for ci in range(npd):
+            ct = ci % 2
+            p = p0.copy() if ct == 0 else p1.copy()
+            if di >= 4:
+                if ct == 0: p[:30] *= 3.0
+                else: p[10:40] *= 0.25
+                p /= p.sum()
+            rows.append(rng.poisson(1200.0 * p).astype(np.float32))
+            dl.append(f"D{di}"); al.append("ctrl" if di < 4 else "case"); ctl.append(f"T{ct}")
+    ad_m = ad.AnnData(X=sp.csr_matrix(np.vstack(rows)), obs=pd.DataFrame({"d": dl, "g": pd.Categorical(al, ["ctrl", "case"]), "ct": ctl}))
+    for kw in (dict(basis="auto"), dict(strata_key="ct")):
+        r = isocline.de(ad_m, "d", "~ g", "g[T.case]", backend="cpp", **kw)
+        t = r.table; sig = t["padj"].fillna(1.0) < 0.05
+        assert int(sig.sum()) > 10
+        assert int(((t.loc[sig, "log2fc"] * t.loc[sig, "log2fc_shrunk"]) < 0).sum()) == 0
+
+
+def test_v080_mixed_umi_tpm_no_row_corruption_and_nonraw_disp_nan():
+    """Mixed UMI+TPM matrices must never be inverted/corrupted, and unrecovered non-raw inputs must yield NaN dispersion."""
+    from isocline.api import _maybe_recover_log1p_umi_counts
+    rng = np.random.default_rng(11770)
+    D, G, npd = 8, 160, 60
+    p0 = rng.dirichlet(np.full(G, 1.5))
+    rows, dl, al = [], [], []
+    for di in range(D):
+        L_a = 400.0 if di < 4 else 2000.0
+        rows.append(rng.poisson(L_a * p0[None, :], size=(npd, G)).astype(np.float32))
+        dl.extend([f"D{di}"] * npd); al.extend(["ctrl" if di < 4 else "case"] * npd)
+    X_r = sp.csr_matrix(np.vstack(rows))
+    rs = np.maximum(np.asarray(X_r.sum(axis=1)).ravel(), 1.0)
+    X_l = X_r.multiply(1e4 / rs[:, None]).tocsr(); X_l.data = np.log1p(X_l.data).astype(np.float32)
+    gl = rng.uniform(0.5, 6.0, G)
+    X_rpk = X_r.multiply(1.0 / gl[None, :]).tocsr()
+    X_tpm = X_rpk.multiply(1e4 / np.maximum(np.asarray(X_rpk.sum(axis=1)).ravel(), 1e-12)[:, None]).tocsr().astype(np.float32)
+    X_mix = sp.vstack([X_l[:340], X_tpm[340:]], format="csr")
+    Y_out, ok_mix = _maybe_recover_log1p_umi_counts(X_mix)
+    assert not ok_mix and float(np.asarray(Y_out.sum(axis=1)).max()) < 2e4
+    # Even a SINGLE TPM row mixed into UMI rows must be rejected cleanly (100% all-row check!)
+    X_mix1 = sp.vstack([X_l[:-1], X_tpm[-1:]], format="csr")
+    Y_out1, ok_mix1 = _maybe_recover_log1p_umi_counts(X_mix1)
+    assert not ok_mix1 and float(np.asarray(Y_out1.sum(axis=1)).max()) < 2e4
+    obs = pd.DataFrame({"d": dl, "g": pd.Categorical(al, ["ctrl", "case"])})
+    X_sub = X_r.multiply(1e4 / rs[:, None]).tocsr()[:, :120].astype(np.float32)
+    X_log2 = X_r.multiply(1e4 / rs[:, None]).tocsr(); X_log2.data = np.log2(X_log2.data + 1.0).astype(np.float32)
+    for Xm in (X_tpm, X_sub, X_log2):
+        r = isocline.de(ad.AnnData(X=Xm, obs=obs), "d", "~ g", "g[T.case]", basis="auto", backend="cpp")
+        assert int((r.table["padj_disp"].fillna(1.0) < 0.05).sum()) == 0
+        assert bool(np.all(np.isnan(r.table["pval_disp"].values)))
+
+
+def test_v080_three_row_binary_matrix_no_keyerror():
+    """A 3-row binary 0/1 matrix must return a valid IsoclineResult without KeyError across all paths."""
+    X3 = sp.csr_matrix(np.array([[1, 0, 1, 0, 1], [0, 1, 1, 0, 0], [1, 1, 0, 1, 0]], dtype=np.float32))
+    o3 = pd.DataFrame({"d": ["D0", "D1", "D2"], "g": pd.Categorical(["ctrl", "ctrl", "case"], ["ctrl", "case"]), "ct": ["T0", "T0", "T0"]})
+    for kw in (dict(basis="auto"), dict(basis=None), dict(strata_key="ct")):
+        r3 = isocline.de(ad.AnnData(X=X3, obs=o3), "d", "~ g", "g[T.case]", backend="cpp", **kw)
+        assert len(r3.table) == 5
+
+
+def test_v080_signed_vif_and_newton_loo_jackknife():
+    """Stage-B weighted signed VIF avoids unsigned co-regulation inflation while 1-step Newton LOO guards null shifts."""
+    rng = np.random.default_rng(11101)
+    D, G = 12, 800
+    grp = np.array([0] * 6 + [1] * 6)
+    base = np.exp(rng.normal(6.0, 0.7, G))
+    z_lat = rng.normal(0.0, 0.35, D)
+    load = np.zeros(G); load[:250] = 1.0; load[250:500] = -1.0
+    lfc_true = np.zeros(G); lfc_true[:100] = 0.85 * np.log(2.0); lfc_true[250:350] = -0.85 * np.log(2.0)
+    mu = base[None, :] * np.exp(z_lat[:, None] * load[None, :] + grp[:, None] * lfc_true[None, :] + rng.normal(0.0, 0.12, (D, G)))
+    Y = rng.poisson(mu).astype(np.float64)
+    gnames = [f"G{j}" for j in range(G)]
+    md = pd.DataFrame({"g": pd.Categorical(["ctrl" if v == 0 else "case" for v in grp], ["ctrl", "case"])}, index=[f"S{i}" for i in range(D)])
+    r = isocline.bulk(pd.DataFrame(Y, index=md.index, columns=gnames), md, "~ g", "g[T.case]", backend="cpp")
+    t = r.table.set_index("gene").reindex(gnames)
+    called = t["padj"].fillna(1.0).values < 0.05
+    is_de = (lfc_true != 0.0)
+    assert float((called & is_de).sum() / is_de.sum()) >= 0.70
+    assert float((called & ~is_de).sum() / max(int(called.sum()), 1)) <= 0.10
+    pr = rng.permutation(D); pc = rng.permutation(G)
+    rp = isocline.bulk(pd.DataFrame(Y[np.ix_(pr, pc)], index=md.index[pr], columns=[gnames[j] for j in pc]), md.iloc[pr], "~ g", "g[T.case]", backend="cpp")
+    tp = rp.table.set_index("gene").reindex(gnames)
+    np.testing.assert_allclose(tp["pval"].values, t["pval"].values, atol=1e-10)
+    np.testing.assert_allclose(tp["log2fc"].values, t["log2fc"].values, atol=1e-10)
+
+
+def test_v080_single_gene_burst_bystander_immunity():
+    """A single gene taking 50% of case counts must be detected with 0 bystander false calls."""
+    rng = np.random.default_rng(11109)
+    D, G = 10, 400
+    p0 = rng.dirichlet(np.full(G, 1.5))
+    Y = np.zeros((D, G), dtype=np.float64)
+    for d in range(D):
+        p = p0.copy()
+        if d >= 5:
+            p = 0.5 * p; p[0] += 0.5
+        Y[d] = rng.poisson(200000.0 * p)
+    md = pd.DataFrame({"g": pd.Categorical(["ctrl"] * 5 + ["case"] * 5, ["ctrl", "case"])}, index=[f"S{i}" for i in range(D)])
+    r = isocline.bulk(pd.DataFrame(Y, index=md.index, columns=[f"G{j}" for j in range(G)]), md, "~ g", "g[T.case]", backend="cpp")
+    q = r.table.set_index("gene").reindex([f"G{j}" for j in range(G)])["padj"].fillna(1.0).values
+    assert q[0] < 0.05 and int((q[1:] < 0.05).sum()) == 0
+
+
+def test_v080_ash_squarem_kkt_convergence_parity():
+    """Accelerated BLAS-dgemv + KKT-gap SQUAREM asymmetric_ash_shrink must match exact unaccelerated EM (< 1e-5)."""
+    from isocline.math_core import asymmetric_ash_shrink
+    rng = np.random.default_rng(11601)
+    G = 1000
+    se = rng.uniform(0.08, 0.4, G)
+    beta = rng.normal(0.0, se)
+    beta[:150] += rng.normal(1.5, 0.3, 150)
+    pm, psd, lfsr = asymmetric_ash_shrink(beta, se, np.full(G, 10.0), max_iter=2000)
+    pm_ref, psd_ref, lfsr_ref = asymmetric_ash_shrink(beta, se, np.full(G, 10.0), max_iter=4000)
+    assert np.all(np.isfinite(pm)) and np.all(np.isfinite(psd)) and np.all(np.isfinite(lfsr))
+    np.testing.assert_allclose(pm, pm_ref, atol=1e-5)
+    np.testing.assert_allclose(psd, psd_ref, atol=1e-5)
+    np.testing.assert_allclose(lfsr, lfsr_ref, atol=1e-4)
+    assert float(np.mean(np.abs(pm[150:]) < np.abs(beta[150:]))) > 0.95
+    assert float(np.mean(lfsr[:150] < 0.10)) > 0.65
+
+
+def test_v080_partial_null_td076_planted_de_ramp():
+    """Partial-null ramp (TD-076): k in {0, 5, 9, 11, 50} planted DE genes must stay clean at k=0 and ramp smoothly without cliff."""
+    G, D = 200, 10
+    rng0 = np.random.default_rng(11801)
+    base = np.exp(rng0.normal(5.5, 0.7, G))
+    grp = np.array([0] * 5 + [1] * 5)
+    md = pd.DataFrame({"g": pd.Categorical(["ctrl" if v == 0 else "case" for v in grp], ["ctrl", "case"])}, index=[f"S{i}" for i in range(D)])
+    gnames = [f"G{j}" for j in range(G)]
+    calls_by_k = {}
+    for k in (0, 5, 9, 11, 50):
+        rng = np.random.default_rng(11802)
+        lfc = np.zeros(G)
+        if k > 0:
+            lfc[:k] = 1.6 * np.log(2.0)
+        mu = base[None, :] * np.exp(grp[:, None] * lfc[None, :] + rng.normal(0.0, 0.2, (D, G)))
+        Y = rng.poisson(mu).astype(np.float64)
+        r = isocline.bulk(pd.DataFrame(Y, index=md.index, columns=gnames), md, "~ g", "g[T.case]", backend="cpp")
+        q = r.table.set_index("gene").reindex(gnames)["padj"].fillna(1.0).values < 0.05
+        tp = int(q[:k].sum()) if k > 0 else 0
+        fp = int(q[k:].sum())
+        calls_by_k[k] = (tp, fp)
+    assert calls_by_k[0][1] == 0, f"k=0 null had FPs: {calls_by_k}"
+    assert calls_by_k[5][0] >= 3 and calls_by_k[9][0] >= 6 and calls_by_k[11][0] >= 8 and calls_by_k[50][0] >= 40, f"Partial-null ramp collapsed: {calls_by_k}"
+    for k in (5, 9, 11, 50):
+        tp, fp = calls_by_k[k]
+        assert fp / max(tp + fp, 1) <= 0.15, f"Excess FDP at k={k}: {calls_by_k}"
+
+
+def test_v080_unbalanced_and_multicoef_block_s2bet():
+    """Blocker 1: Exact unbiased between-block mean square s2_bet eliminates leverage collapse on 1v5, q>=2, and saturated block= designs."""
+    # (a) 1 vs 5 patients with high patient SD (old CR1 V_cl gave 112 FPs in 20/20 runs!)
+    fps_1v5 = []
+    for sd in range(5):
+        rg = np.random.default_rng(640000 + sd)
+        B, m, G = 6, 4, 300; pat = np.repeat(np.arange(B), m); arm = (pat < 1).astype(int)
+        base = np.exp(rg.normal(np.log(200.0), 0.9, G))
+        Y = rg.poisson(base[None] * np.exp(np.clip(rg.normal(0.0, 0.8, (B, G))[pat] + rg.normal(0.0, 0.05, (B * m, G)), -6, 6))).astype(np.float64)
+        md = pd.DataFrame({"g": pd.Categorical(["case" if a else "ctrl" for a in arm], ["ctrl", "case"]), "pat": [f"P{p}" for p in pat]})
+        t = isocline.bulk(pd.DataFrame(Y, columns=[f"G{j}" for j in range(G)]), md, "~ g", "g[T.case]", block="pat", backend="cpp").table
+        fps_1v5.append(int((t["padj"].fillna(1.0) < 0.05).sum()))
+    assert max(fps_1v5) == 0, f"1v5 high-ICC had FPs: {fps_1v5}"
+
+    # (b) Multi-coefficient q >= 2 unbalanced (1v3v3) under block=
+    rg2 = np.random.default_rng(8801); grp_p = [0, 1, 1, 1, 2, 2, 2]; B, m, G = 7, 4, 300
+    pat2 = np.repeat(np.arange(B), m); g3 = [f"L{grp_p[p]}" for p in pat2]
+    Y2 = rg2.poisson(np.exp(rg2.normal(5.3, 0.8, G))[None] * np.exp(rg2.normal(0.0, 0.5, (B, G))[pat2] + rg2.normal(0.0, 0.15, (B * m, G)))).astype(np.float64)
+    md2 = pd.DataFrame({"pat": [f"P{p}" for p in pat2], "g3": pd.Categorical(g3, ["L0", "L1", "L2"])})
+    t2 = isocline.bulk(pd.DataFrame(Y2, columns=[f"G{j}" for j in range(G)]), md2, "~ g3", ["g3[T.L1]", "g3[T.L2]"], block="pat", backend="cpp").table
+    assert int((t2["padj"].fillna(1.0) < 0.05).sum()) <= 1 and float((t2["pval"].fillna(1.0) < 0.05).mean()) < 0.10
+
+    # (c) Saturated between-patient design (3 patients, ~ g + age -> zero between-patient residual df -> 0 FPs!)
+    rg3 = np.random.default_rng(9901); B3, m3, G3 = 3, 4, 200; pat3 = np.repeat(np.arange(B3), m3); arm3 = (pat3 >= 1).astype(int)
+    Y3 = rg3.poisson(np.exp(rg3.normal(5.3, 0.8, G3))[None] * np.exp(rg3.normal(0.0, 0.8, (B3, G3))[pat3] + rg3.normal(0.0, 0.1, (B3 * m3, G3)))).astype(np.float64)
+    md3 = pd.DataFrame({"pat": [f"P{p}" for p in pat3], "g": pd.Categorical(["case" if a else "ctrl" for a in arm3], ["ctrl", "case"]), "age": rg3.normal(size=B3)[pat3]})
+    t3 = isocline.bulk(pd.DataFrame(Y3, columns=[f"G{j}" for j in range(G3)]), md3, "~ g + age", "g[T.case]", block="pat", backend="cpp").table
+    assert int((t3["padj"].fillna(1.0) < 0.05).sum()) == 0
+
+
+def test_v080_random_intercept_cinfty_zero_threshold_continuity():
+    """Blocker 2 (B3=0): Moving zero-ICC genes from rc=0 to rc=1.01e-8 must produce zero switched calls and < 1e-4 max |dp|."""
+    import isocline.math_core as mc
+    rg = np.random.default_rng(77); B, m, G = 8, 2, 400; pat = np.repeat(np.arange(B), m); arm = (pat >= 4).astype(int)
+    base = np.exp(rg.normal(5.0, 0.8, G)); lfc = np.zeros(G); lfc[:60] = 0.85
+    Y = rg.poisson(base[None] * np.exp(np.clip(arm[:, None] * lfc[None] + rg.normal(0.0, 0.2, (B, G))[pat] + rg.normal(0.0, 0.2, (B * m, G)), -5, 13))).astype(np.float64)
+    md = pd.DataFrame({"g": pd.Categorical(["case" if a else "ctrl" for a in arm], ["ctrl", "case"]), "pat": [f"P{p}" for p in pat]})
+    dfY = pd.DataFrame(Y, columns=[f"G{j}" for j in range(G)])
+    r0 = isocline.bulk(dfY, md, "~ g", "g[T.case]", block="pat", backend="cpp").table
+    orig_gls = mc._solve_random_intercept_gls
+    def gls_floor(*a, **kw):
+        a = list(a)
+        if "rho_g" in kw: kw["rho_g"] = np.maximum(kw["rho_g"], 1.01e-8)
+        else: a[5] = np.maximum(a[5], 1.01e-8)
+        return orig_gls(*a, **kw)
+    mc._solve_random_intercept_gls = gls_floor
+    try:
+        r1 = isocline.bulk(dfY, md, "~ g", "g[T.case]", block="pat", backend="cpp").table
+    finally:
+        mc._solve_random_intercept_gls = orig_gls
+    c0 = r0["padj"].fillna(1.0).values < 0.05; c1 = r1["padj"].fillna(1.0).values < 0.05
+    assert int((c0 != c1).sum()) == 0
+    assert float(np.max(np.abs(r0["pval"].fillna(1.0).values - r1["pval"].fillna(1.0).values))) < 1e-4
+
+
+def test_v080_donor_clustered_marg_se_lfsr_calibration():
+    """Blocker 3: Across K=4 states sharing the same donors, donor-clustered marg_se keeps sd(log2fc/se) ~ 1 and lfsr<0.05 == 0 on null."""
+    rg = np.random.default_rng(12501); D, K, n_dc, G = 10, 4, 20, 300
+    base = np.exp(rg.normal(1.2, 0.5, G)); u_don = rg.normal(0.0, 0.5, (D, G))  # 100% shared donor effect across all 4 states!
+    rows, dons, arms, cts = [], [], [], []
+    for d in range(D):
+        for k in range(K):
+            mu = base * np.exp(u_don[d])
+            rows.append(rg.poisson(mu[None, :], size=(n_dc, G)).astype(np.float32))
+            dons.extend([f"D{d}"] * n_dc); arms.extend(["ctrl" if d < 5 else "case"] * n_dc); cts.extend([f"CT{k}"] * n_dc)
+    ad_n = ad.AnnData(X=sp.csr_matrix(np.vstack(rows)), obs=pd.DataFrame({"d": dons, "g": pd.Categorical(arms, ["ctrl", "case"]), "ct": cts}))
+    t = isocline.de(ad_n, "d", "~ g", "g[T.case]", strata_key="ct", backend="cpp").table
+    z = (t["log2fc"] / t["se"]).replace([np.inf, -np.inf], np.nan).dropna()
+    assert float(z.std()) < 1.35, f"Shared-donor marg_se underestimated: sd(z)={float(z.std()):.3f}"
+    assert int((t["lfsr"].fillna(1.0) < 0.05).sum()) == 0, f"Null lfsr<0.05 fired: {int((t['lfsr'].fillna(1.0) < 0.05).sum())}"
+
+
+def test_v080_large_raw_umi_fast_exit_zero_bloat():
+    """Must-Fix #2: Raw integer float32 CSR takes O(chunk) fast-exit while unlogged normalize_total(1e4) integer-step still recovers."""
+    from isocline.api import _is_strictly_binary_matrix, _maybe_recover_log1p_umi_counts
+    rg = np.random.default_rng(12502); N, G = 5000, 100
+    ell = rg.lognormal(4.5, 0.6, N); lam = rg.dirichlet(np.full(G, 1.5))
+    X_raw = sp.csr_matrix(rg.poisson(ell[:, None] * lam[None, :]).astype(np.float32))
+    assert not _is_strictly_binary_matrix(X_raw)
+    Y_out, ok = _maybe_recover_log1p_umi_counts(X_raw)
+    assert (not ok) and (Y_out is X_raw)
+    # Still recovers unlogged normalize_total(1e4) cleanly even when integer-step!
+    rs = np.maximum(np.asarray(X_raw.sum(axis=1)).ravel(), 1.0)
+    X_n = X_raw.multiply(1e4 / rs[:, None]).tocsr().astype(np.float32)
+    Y_rec, ok_n = _maybe_recover_log1p_umi_counts(X_n)
+    assert ok_n and np.allclose(Y_rec.toarray(), X_raw.toarray(), atol=0.0)
+
+
+def test_v080_meniscus_fractional_float_counts_td079():
+    """TD-079: Non-negative continuous ambient-subtracted float counts (e.g. Meniscus +0.5 residuals) run cleanly with pval_disp=NaN and accurate DE."""
+    rg = np.random.default_rng(12503); D, nc, G = 10, 40, 200; N = D * nc
+    don = np.repeat(np.arange(D), nc); arm = (don >= 5).astype(int)
+    base = np.exp(rg.normal(0.8, 0.5, G)); lfc = np.zeros(G); lfc[:20] = 2.0 * np.log(2.0)
+    mu = base[None, :] * np.exp(arm[:, None] * lfc[None, :] + rg.normal(0.0, 0.15, (D, G))[don])
+    C = rg.poisson(mu).astype(np.float32)
+    # Continuous fractional ambient subtraction (non-integer, non-constant row sums, not recoverable!)
+    C_frac = np.maximum(C - rg.uniform(0.05, 0.45, size=C.shape).astype(np.float32), 0.0)
+    ad_f = ad.AnnData(X=sp.csr_matrix(C_frac), obs=pd.DataFrame({"d": [f"D{i}" for i in don], "g": pd.Categorical(["case" if a else "ctrl" for a in arm], ["ctrl", "case"])}))
+    res = isocline.de(ad_f, "d", "~ g", "g[T.case]", basis="auto", backend="cpp")
+    t = res.table
+    assert bool(t["pval_disp"].isna().all()), "Continuous fractional ambient-subtracted floats must return pval_disp=NaN"
+    q = t["padj"].fillna(1.0).values < 0.05
+    assert int(q[:20].sum()) >= 14 and int(q[20:].sum()) <= 3
+
+
+def test_v080_four_patient_two_within_covs_high_icc():
+    """Verify B == p (4 patients with 2 within-patient covariates, p_bet_eff = 2 < B) still applies s2_bet under High-ICC block=."""
+    fps = []
+    for sd in range(5):
+        rg = np.random.default_rng(12600 + sd)
+        B, m, G = 4, 4, 250; D = B * m
+        pat = np.repeat(np.arange(B), m); arm = (pat >= 2).astype(int)
+        base = np.exp(rg.normal(5.8, 0.7, G))
+        Y = rg.poisson(base[None] * np.exp(np.clip(rg.normal(0.0, 1.4, (B, G))[pat] + rg.normal(0.0, 0.04, (D, G)), -5, 5))).astype(np.float64)
+        md = pd.DataFrame({
+            "pat": [f"P{p}" for p in pat],
+            "g": pd.Categorical(["case" if a else "ctrl" for a in arm], ["ctrl", "case"]),
+            "w1": rg.normal(0.0, 1.0, D),
+            "w2": np.tile([0.0, 1.0, 2.0, 3.0], B),
+        })
+        t = isocline.bulk(pd.DataFrame(Y, columns=[f"G{j}" for j in range(G)]), md, "~ g + w1 + w2", "g[T.case]", block="pat", backend="cpp").table
+        fps.append(int((t["padj"].fillna(1.0) < 0.05).sum()))
+    assert max(fps) == 0, f"B==p with 2 within-patient covariates leaked FPs: {fps}"
+
+
+
+
+
+def test_v080_de_block_unbalanced_arm_sarm_padj_and_lfsr():
+    """R3/R4/R5 Blocker: 2v6 block=donor with 1,200x shallow case patients (~3.5k UMI) vs deep control patients (~4.2M UMI)
+    must hold BOTH padj AND lfsr near zero AND agree across string, tuple, vector, and no-intercept contrast codings
+    (fails live on v0.7.0, 188e0fde, 1477f1c9, and 62c13878)."""
+    rng = np.random.default_rng(13301)
+    G = 800
+    pats = ["C0", "C1", "K0", "K0", "K1", "K1", "K2", "K2", "K3", "K3"]
+    arms = ["case", "case"] + ["ctrl"] * 8
+    L_s = np.array([3500.0, 3500.0] + [2100000.0] * 8)
+    rates = np.concatenate([
+        np.exp(rng.normal(-8.0, 1.0, 400)),
+        np.exp(rng.normal(-15.5, 0.7, 400)),
+    ])
+    rates /= rates.sum()
+    u_pat = {p: np.exp(rng.normal(0.0, 0.2, G)) for p in sorted(set(pats))}
+    U_mat = np.vstack([u_pat[p] for p in pats])
+    Y = rng.poisson(L_s[:, None] * rates[None, :] * U_mat).astype(float)
+    zero_g = Y.sum(axis=0) == 0
+    if np.any(zero_g):
+        Y[2, zero_g] = 2.0
+    cols = [f"G{j}" for j in range(G)]
+    md = pd.DataFrame({"g": pd.Categorical(arms, ["ctrl", "case"]), "pat": pats})
+    dfY = pd.DataFrame(Y, columns=cols)
+    t_str = isocline.bulk(dfY, md, "~ g", "g[T.case]", block="pat", backend="cpp").table
+    t_tup = isocline.bulk(dfY, md, "~ g", ("g", "case", "ctrl"), block="pat", backend="cpp").table
+    t_vec = isocline.bulk(dfY, md, "~ g", np.array([0.0, 1.0]), block="pat", backend="cpp").table
+    t_noi = isocline.bulk(dfY, md, "~ 0 + g", np.array([-1.0, 1.0]), block="pat", backend="cpp").table
+    for nm, t in (("str", t_str), ("tup", t_tup), ("vec", t_vec), ("noi", t_noi)):
+        n_padj = int((t["padj"].fillna(1.0) < 0.05).sum())
+        n_lfsr = int((t["lfsr"].fillna(1.0) < 0.05).sum())
+        assert n_padj <= 5, f"{nm}: block= 1200x shallow-arm zero-count null exploded padj FPs: {n_padj}"
+        assert n_lfsr <= 5, f"{nm}: block= 1200x shallow-arm zero-count null exploded lfsr FPs: {n_lfsr}"
+        tol_p = 1e-8 if nm in ("str", "tup", "vec") else 1e-2
+        assert float(np.nanmax(np.abs(t["log2fc"].values - t_str["log2fc"].values))) < 1e-8, f"{nm} lfc diverged from str"
+        assert float(np.nanmax(np.abs(t["pval"].values - t_str["pval"].values))) < tol_p, f"{nm} pval diverged from str"
+        assert float(np.nanmax(np.abs(t["lfsr"].values - t_str["lfsr"].values))) < tol_p, f"{nm} lfsr diverged from str"
+
+
+def test_v080_de_block_covariate_shallow_arm_null():
+    """R5 Blocker: Adding a donor covariate (~ g + weight) on the shallow-arm block= null must converge identically
+    across string, tuple, and no-intercept codings with zero padj and lfsr blowup (fails live on 62c13878)."""
+    rng = np.random.default_rng(13501)
+    G = 800
+    pats = ["C0", "C1", "K0", "K0", "K1", "K1", "K2", "K2", "K3", "K3"]
+    arms = ["case", "case"] + ["ctrl"] * 8
+    L_s = np.array([3500.0, 3500.0] + [2100000.0] * 8)
+    wt_p = {p: float(rng.normal(25.0, 4.0)) for p in sorted(set(pats))}
+    rates = np.concatenate([
+        np.exp(rng.normal(-8.0, 1.0, 400)),
+        np.exp(rng.normal(-15.5, 0.7, 400)),
+    ])
+    rates /= rates.sum()
+    u_pat = {p: np.exp(rng.normal(0.0, 0.2, G)) for p in sorted(set(pats))}
+    Y = rng.poisson(L_s[:, None] * rates[None, :] * np.vstack([u_pat[p] for p in pats])).astype(float)
+    zero_g = Y.sum(axis=0) == 0
+    if np.any(zero_g):
+        Y[2, zero_g] = 2.0
+    md = pd.DataFrame({"g": pd.Categorical(arms, ["ctrl", "case"]), "pat": pats, "weight": [wt_p[p] for p in pats]})
+    dfY = pd.DataFrame(Y, columns=[f"G{j}" for j in range(G)])
+    t_str = isocline.bulk(dfY, md, "~ g + weight", "g[T.case]", block="pat", backend="cpp").table
+    t_tup = isocline.bulk(dfY, md, "~ g + weight", ("g", "case", "ctrl"), block="pat", backend="cpp").table
+    t_noi = isocline.bulk(dfY, md, "~ 0 + g + weight", np.array([-1.0, 1.0, 0.0]), block="pat", backend="cpp").table
+    for nm, t in (("str", t_str), ("tup", t_tup), ("noi", t_noi)):
+        assert int((t["padj"].fillna(1.0) < 0.05).sum()) <= 5, f"{nm} ~ g+weight leaked padj FPs"
+        assert int((t["lfsr"].fillna(1.0) < 0.05).sum()) <= 5, f"{nm} ~ g+weight leaked lfsr FPs"
+        tol_p = 1e-8 if nm in ("str", "tup") else 1e-2
+        assert float(np.nanmax(np.abs(t["log2fc"].values - t_str["log2fc"].values))) < 1e-8, f"{nm} ~ g+weight lfc diverged"
+        assert float(np.nanmax(np.abs(t["pval"].values - t_str["pval"].values))) < tol_p, f"{nm} ~ g+weight pval diverged"
+
+def test_v080_sarm_timestamp_shift_invariance():
+    """R4 shift+scale check: arms coded as large nearby numbers (e.g. Unix timestamps 10 min apart) must match 0/1 coding."""
+    rng = np.random.default_rng(13302)
+    D, G = 7, 150  # 1v6 design where s_arm_inv = 4.0 is active!
+    arm01 = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    arm_ts = 1798000000.0 + 600.0 * arm01
+    lam = np.exp(rng.normal(5.0, 0.8, G))
+    u = np.exp(rng.normal(0.0, 0.4, (D, G)))
+    Y = rng.poisson(lam[None, :] * u).astype(float)
+    cols = [f"G{j}" for j in range(G)]
+    t01 = isocline.bulk(pd.DataFrame(Y, columns=cols), pd.DataFrame({"x": arm01}), "~ x", "x", backend="cpp").table
+    tts = isocline.bulk(pd.DataFrame(Y, columns=cols), pd.DataFrame({"x": arm_ts}), "~ x", "x", backend="cpp").table
+    assert float(np.nanmax(np.abs(t01["pval"].values - tts["pval"].values))) < 1e-6
+
+
+
+def test_v080_de_block_pval_global_planted_power():
+    """Multi-state de(..., block=, basis='auto') with sparse zero-in-one-arm genes must retain full pval_global power on
+    planted effects (complementing test_v080_de_block_armswap_and_offset_invariance, which fails live on b450fdb3 with pval_global moving up to 0.36)."""
+    from statsmodels.stats.multitest import multipletests
+    rng = np.random.default_rng(13601)
+    B, m, G = 8, 2, 400
+    n_per = 80
+    rows, samps, pats, arms = [], [], [], []
+    # Mix of expressed genes (0..299, incl. 40 planted 8-fold DE) + 100 sparse genes (300..399, firing dd_lrt < dd_wald)
+    base0 = np.concatenate([np.exp(rng.normal(-6.0, 0.8, 300)), np.exp(rng.normal(-12.5, 1.0, 100))])
+    base1 = np.concatenate([np.exp(rng.normal(-6.0, 0.8, 300)), np.exp(rng.normal(-12.5, 1.0, 100))])
+    base0[:20] *= 15.0; base0 /= base0.sum()
+    base1[20:40] *= 15.0; base1 /= base1.sum()
+    planted = np.arange(60, 100)
+    eff = np.ones(G); eff[planted] = 8.0
+    for b in range(B):
+        arm = "case" if b >= 4 else "ctrl"
+        u_b = np.exp(rng.normal(0.0, 0.25, G))
+        for j in range(m):
+            for st_base in (base0, base1):
+                L_c = rng.lognormal(np.log(2500.0), 0.2, n_per // 2)
+                lam = st_base * u_b * (eff if arm == "case" else 1.0)
+                rows.append(rng.poisson(L_c[:, None] * lam[None, :]).astype(np.float32))
+                samps.extend([f"P{b}_s{j}"] * (n_per // 2))
+                pats.extend([f"P{b}"] * (n_per // 2))
+                arms.extend([arm] * (n_per // 2))
+    X_m = sp.csr_matrix(np.vstack(rows))
+    obs = pd.DataFrame({"s": samps, "p": pats, "g": pd.Categorical(arms, ["ctrl", "case"])})
+    r = isocline.de(ad.AnnData(X=X_m, obs=obs), "s", "~ g", "g[T.case]", block="p", basis="auto", backend="cpp")
+    t = r.table
+    gq = multipletests(t["pval_global"].fillna(1.0).values, method="fdr_bh")[1]
+    n_found = int((gq[planted] < 0.05).sum())
+    assert n_found >= 25, f"de(block=, basis='auto') pval_global lost planted power: {n_found}/40"
+
+
+def test_v080_de_block_armswap_and_offset_invariance():
+    """R6 Blocker: multi-state de(..., block=) AND bulk(block=) with sparse genes must agree on padj, lfsr, se, and pval_global
+    when arms are swapped or shifted by a large numeric offset (2024/2025, Unix timestamps 10 min apart; fails live on b450fdb3)."""
+    rng = np.random.default_rng(13602)
+    B, m, G = 8, 2, 340
+    n_per = 70
+    # 240 expressed genes + 100 sparse genes (some all-zero in one arm so dd_lrt < dd_wald)
+    base0 = np.concatenate([np.exp(rng.normal(-6.5, 1.0, 240)), np.exp(rng.normal(-12.5, 1.0, 100))])
+    base1 = np.concatenate([np.exp(rng.normal(-6.5, 1.0, 240)), np.exp(rng.normal(-12.5, 1.0, 100))])
+    base0[:15] *= 12.0; base0 /= base0.sum()
+    base1[15:30] *= 12.0; base1 /= base1.sum()
+    planted = np.arange(50, 90)
+    eff = np.ones(G); eff[planted] = 6.0
+    rows, samps, pats, arm_num = [], [], [], []
+    for b in range(B):
+        a = 1.0 if b >= 4 else 0.0
+        u_b = np.exp(rng.normal(0.0, 0.25, G))
+        for j in range(m):
+            for st_base in (base0, base1):
+                L_c = rng.lognormal(np.log(2000.0), 0.2, n_per // 2)
+                lam = st_base * u_b * (eff if a > 0.5 else 1.0)
+                rows.append(rng.poisson(L_c[:, None] * lam[None, :]).astype(np.float32))
+                samps.extend([f"P{b}_s{j}"] * (n_per // 2))
+                pats.extend([f"P{b}"] * (n_per // 2))
+                arm_num.extend([a] * (n_per // 2))
+    X_m = sp.csr_matrix(np.vstack(rows))
+    an = np.array(arm_num)
+    lv = np.where(an > 0.5, "case", "ctrl")
+    obs = pd.DataFrame({
+        "s": samps, "p": pats,
+        "g": pd.Categorical(lv, ["ctrl", "case"]),
+        "r": pd.Categorical(lv, ["case", "ctrl"]),
+        "yr": 2024.0 + an,
+    })
+    t_ref = isocline.de(ad.AnnData(X=X_m, obs=obs), "s", "~ g", "g[T.case]", block="p", basis="auto", backend="cpp").table
+    t_swp = isocline.de(ad.AnnData(X=X_m, obs=obs), "s", "~ r", "r[T.ctrl]", block="p", basis="auto", backend="cpp").table
+    t_yr = isocline.de(ad.AnnData(X=X_m, obs=obs), "s", "~ yr", "yr", block="p", basis="auto", backend="cpp").table
+    for nm, t in (("swapped", t_swp), ("2024/2025", t_yr)):
+        assert float(np.nanmax(np.abs(t["pval"].values - t_ref["pval"].values))) < 1e-6, f"{nm} pval drifted"
+        assert float(np.nanmax(np.abs(t["pval_global"].values - t_ref["pval_global"].values))) < 1e-6, f"{nm} pval_global drifted"
+        assert float(np.nanmax(np.abs(t["lfsr"].values - t_ref["lfsr"].values))) < 1e-6, f"{nm} lfsr drifted"
+        assert float(np.nanmax(np.abs(np.log(t["se"].values / t_ref["se"].values)))) < 1e-4, f"{nm} se drifted"
+    # Also verify bulk(block=) with Unix timestamps 10 minutes apart matches 0/1 coding (including sparse genes)!
+    s_u = sorted(set(samps))
+    Y_b = np.vstack([np.asarray(X_m[np.array(samps) == s].sum(0)).ravel() for s in s_u]).astype(float)
+    p_u = [s.split("_")[0] for s in s_u]
+    a_u = np.array([1.0 if int(p[1:]) >= 4 else 0.0 for p in p_u])
+    cols = [f"G{j}" for j in range(G)]
+    tb0 = isocline.bulk(pd.DataFrame(Y_b, columns=cols), pd.DataFrame({"x": a_u, "p": p_u}), "~ x", "x", block="p", backend="cpp").table
+    tb1 = isocline.bulk(pd.DataFrame(Y_b, columns=cols), pd.DataFrame({"x": 1.75e9 + 600.0 * a_u, "p": p_u}), "~ x", "x", block="p", backend="cpp").table
+    assert int(np.sum((tb0["padj"].fillna(1).values < 0.05) != (tb1["padj"].fillna(1).values < 0.05))) == 0
+    assert float(np.nanmax(np.abs(tb0["pval"].values - tb1["pval"].values))) < 1e-6

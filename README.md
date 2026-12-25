@@ -12,6 +12,9 @@ Isocline models single-cell cohorts as donor-replicated expression fields over a
 
 ## Key Capabilities
 
+- **Normalized, `log1p`, and binary `0/1` resilience:** Automatically recovers exact raw UMI counts from library-normalized (`normalize_total`) and `log1p`-transformed matrices across in-memory and `backed="r"` files (0 false calls on 5x depth shifts), and models strictly binary `0/1` data via pooled monotone isotonic exposures (73.2x fewer depth false calls and +4.3 pp higher recall).
+- **Calibrated high-ICC repeated measures with covariates:** Fits conditional patient random intercepts via Laplace/PQL with unbalanced Woodbury whitening and exact effective between-block degrees of freedom, reducing high-ICC (`r ~ 0.999`) repeated-measures false discoveries with continuous covariates from 10/10 runs (mean 26.5) to 0/10.
+- **Stage-B signed VIF, child-leaf geometry & continuous effective-donor support:** Combines weighted signed VIF with an O(D*G) 1-step Newton leave-one-donor/block-out jackknife, local participation-ratio child-leaf partitioning, and continuous effective-donor scaling, lifting Squair-5 AUCC@500 to 0.2654 (Spearman 0.4918), Schurch 12v12 TPR to 0.7301 (+29.1 pp at 0.0188 FDP), and TMS aging discoveries to 378 while cutting Pancreas 2v6 nulls (4.75 to 2.68, worst 78 to 39) and 20-seed missing-stromal nulls (53.45 to 43.15).
 - **Zero tuning knobs:** Dispersion priors, effective degrees of freedom, unequal-depth shot noise, and unimodal state boundaries are inferred directly from the data.
 - **Self-consistent heavy-tail moderation:** Estimates cross-gene empirical-Bayes priors before applying donor kurtosis deflation consistently to both posterior variance and degrees of freedom, slashing uneven-cohort and random-split false-call tails.
 - **Companion dispersion testing at all scales:** Computes depth-invariant biological variance shifts (`pval_disp`, `padj_disp`) via fused Pass-2 or memory-bounded stratum tiling, lifting equal-mean bimodality recall 2.08x (4/349 real null splits: 0/240 TMS, 0/40 TMS 5x, 0/17 blood/gut, 1/24 missing stromal, 3/28 pancreas).
@@ -48,7 +51,47 @@ Pass `strata_key="cell_type"` for pre-annotated cell types, or `block="patient_i
 
 ---
 
-## Benchmark Summary (v0.6.1 vs v0.7.0)
+## Benchmark Summary (v0.7.0 vs v0.8.0)
+
+All v0.8.0 numbers below were measured from one compiled release wheel against v0.7.0 on identical inputs and paired runs. Every table cell matches the release metrics file.
+
+### v0.8.0 Core Upgrades (Paired v0.7.0 vs v0.8.0)
+
+Isocline v0.8.0 upgrades Stage-B compositional alignment to weighted signed VIF plus an O(D*G) 1-step Newton leave-one-donor/block-out jackknife, accelerates empirical-Bayes shrinkage with BLAS-dgemv SQUAREM, and hardens repeated-measures and non-raw inputs across in-memory and `backed="r"` matrices.
+
+| Benchmark | v0.7.0 | v0.8.0 |
+|---|---:|---:|
+| Squair-5 AUCC@500 | 0.2519 | 0.2654 |
+| Squair-5 LFC Spearman | 0.4758 | 0.4918 |
+| Schurch 12v12 TPR at 5% FDR | 0.4396 | 0.7301 |
+| Schurch 12v12 AUCC@500 | 0.7420 | 0.8381 |
+| Schurch 12v12 wall time (s) | 7.82 | 3.95 |
+| SEQC 613 TaqMan AUROC | 0.9405 | 0.9273 |
+| SEQC 613 top-200 AUCC | 0.7911 | 0.6654 |
+| SEQC 613 FDP at 5% FDR | 0.0632 | 0.0939 |
+| SEQC 613 wall time (s) | 17.99 | 6.10 |
+| Airway paired wall time (s) | 28.53 | 8.61 |
+| 1M x 300 sparse raw auto wall (s) | 18.07 | 16.18 |
+| Kang PBMC IFN-beta discoveries | 3781 | 3258 |
+| Haber gut Salmonella discoveries | 707 | 697 |
+| Muscat raw TPR at 5% FDR | 0.5900 | 0.6167 |
+| Muscat binary 0/1 AUPRC | 0.8759 | 0.8930 |
+| Muscat binary 0/1 TPR at 5% FDR | 0.4533 | 0.4967 |
+| TMS aging muscle discoveries | 147 | 378 |
+| Kong 5x depth raw (mean / disp FP) | 0 / 0 | 0 / 0 |
+| Kong 5x depth normalized 1e4 (mean / disp FP) | 35 / 9037 | 0 / 0 |
+| Kong 5x depth log1p(norm1e4) (mean / disp FP) | 360 / 11638 | 0 / 0 |
+| Kong 5x depth binary 0/1 auto (mean / disp FP) | 1318 / 2438 | 18 / 0 |
+| Kong 5x depth binary 0/1 auto global FP | 112 | 65 |
+| Kong 5x depth binary 0/1 strata key (mean / disp FP) | 1805 / 5804 | 675 / 0 |
+| High-ICC r=0.999 with covariate (runs >0 / p below 0.05 share) | 10 / 0.2915 | 0 / 0.0145 |
+| Pancreas 28 2v6 (mean / worst FP) | 4.75 / 78 | 2.68 / 39 |
+| Kong Stromal 20-seed drop-out (mean FP) | 53.45 | 43.15 |
+
+**Non-raw input scope and boundaries:** Raw integer UMI counts remain the recommended input. Exact cell-level UMI recovery applies only when 100% of all non-empty cells satisfy exact integer-step scaling (`normalize_total(S) + log1p`, `log1p(raw_counts)`, or unlogged `normalize_total(S)` in float32 up to ~3e5 counts/gene); length-normalized `TPM`/`FPKM`, `log2(x+1)`, mixed UMI+TPM matrices, and subsetted normalized matrices are left unmodified and receive `NaN` for `pval_disp`/`padj_disp`. On strictly binary `0/1` matrices with heterogeneous cell types, pass `basis="auto"` or `strata_key=` rather than unstratified `basis=None` so pooled PAVA depth exposures condition on cell state.
+
+### Historical Baseline (v0.6.1 vs v0.7.0)
+
 
 All v0.7.0 numbers below were measured from one compiled release wheel against live main (v0.6.1 + PR #10) on identical inputs, with the runtimes below paired in the same container (except the shrinkage step). Every table cell is generated programmatically from the release metrics file.
 
@@ -138,18 +181,23 @@ All v0.7.0 numbers below were measured from one compiled release wheel against l
 ## Known Limitations & Tradeoffs
 
 - **Calibration-versus-call-count trade:** Post-EB kurtosis moderation cuts TMS unconstrained nulls 5.9x and pancreas 2v6 nulls 2.3x, while trimming borderline calls on Haber (909 to 707, +6.1 pp precision), Kong IBD (854 to 810, +0.9 pp), Kong CD6 (223 to 198), and aging muscle (205 to 147).
-- **Incumbent bulk and pseudobulk gaps:** On Squair-5, v0.7.0 reaches AUCC@500 0.2519 versus edgeR-LRT 0.277; on Schurch 12v12 yeast, T00 TPR is 0.4396 versus ~0.80 for edgeR and DESeq2 (at zero WT50 false calls).
+- **Incumbent bulk & asymmetric-shift tradeoffs:** On Squair-5, v0.8.0 reaches AUCC@500 0.2654 (Spearman 0.4918, ahead of PyDESeq2 0.2636 / 0.4882) vs edgeR-LRT 0.277; on Schurch 12v12 yeast, T00 TPR reaches 0.7301 at 0.0188 FDP (zero WT5 false calls) vs ~0.80 at 0.023 FDP for DESeq2.
+- **Symmetric Stage-B EM tradeoffs:** Symmetric Stage-B trades SEQC top-200 AUCC (0.7911 to 0.6654) and FDP (0.0632 to 0.0939), extreme 80% small-varied one-sided UP shifts (27% vs 5% null p below 0.05), 1 of 60 random 6v6 WT yeast splits (887 calls vs 0), and slightly lower gut PyDESeq2 overlap.
+- **Single-donor-arm & binary-depth tradeoffs:** `max(1, 2/D_eff)^2` halves Pancreas 2v6 nulls (4.75/78 to 2.68/39) while lowering 1v6 power at SD 0.4 (2/100 vs 94/100; 1v6 at SD 0.15 and 2v6 at SD 0.4 stay 99-100/100; same under `block=`). On 5x binary depth shifts, isotonic exposure holds nulls near zero at lower recall (0-2/40 planted vs 36-40 raw; 250 calls & 12/12 ISGs on thinned Kang).
 - **Companion dispersion scope & union FDR:** `pval_disp`/`padj_disp` return `NaN` on bulk, `q > 1`, `< 4` donors (or `< 4` blocks), or between-block `block=` contrasts with within-block covariates, and unioning two 5% tests omits joint FWER control (0 FPs in 191 `muscat` calls; 4/349 real null splits and 1 on the 32k disc).
 - **Dispersion mean-shift coupling:** On equal-CV2 simulations with strong 4x mean shifts at 12v12 donors, mean-variance coupling triggers ~2.5 false dispersion calls out of 119 shifted genes in 15/20 runs (0–1/20 at 6v6).
-- **High-ICC repeated measures with covariates:** The 0/30 high-ICC (r~0.999) result holds for `~ group` alone; adding a continuous within-patient covariate still fires across ICC 0.78–0.999 (25/30 at 0.999, 22/30 at 0.984, 6/30 at 0.90, 5/30 at 0.78 vs 24/30–29/30 in v0.6.1). Bulk `1 pair + 6 singles` stays at mean 0.28.
+- **High-ICC & repeated-measures `block=` calibration:** v0.8.0 eliminates high-ICC (`r ~ 0.999`) repeated-measures false calls with covariates (`0/30` across `~ g`, `~ g + batch`, and `~ g + ph`) and cuts Pancreas 2v6 seed-3 `de(..., block=)` `auto` false calls 814x (1,628 to 2; `lfsr` 0 vs blank in v0.7.0).
+- **Unseen `de(..., block=)` 2v6 splits:** Across 21 unseen Pancreas split seeds (50–70), `~ g` on `24-M-60 + 30-M-4` gives median 0 (worst 37, 8/21 in 30–37 vs worst 15 in v0.7.0; 0/21 `lfsr`) and `21-F-54 + 24-M-60` drops worst 551 to 19 (0/21 above 20); `~ g + weight` gives median 0 (worst 17 and 1, 0/21 above 20 vs 589 in v0.7.0).
+- **Repeated-measures 4v4 `lfsr` tail:** On 12 splits of one 4v4 pancreas pair (`18-F-50, 18-M-52, 21-F-55, 30-M-4`), 10/12 splits give 0 `auto` `lfsr` calls while 2/12 give 87 and 167 (down from 457 and 575 without the LRT SE floor).
+- **Planted-effect `bulk(block=)` power vs FDR:** On seeds 9001–9004 (muscle) and 9001–9002 (gut), v0.8.0 finds 2,252 vs 2,708 on muscle (ahead of 1-sample-per-donor 2,111 at 1.0% FDP; FDP 2.55% vs 5.38%) and 1,814 vs 2,125 on gut (vs 1-sample-per-donor 2,398 at 1.4%; FDP 0.49% vs 2.43%); bulk `1 pair + 6 singles` stays at mean 0.28.
 - **`strata_key=` global tail & explicit-`basis` splits:** On 6 fresh gut shuffles with `strata_key=`, `padj` gave 0/6 false calls while unadjusted `pval_global` gave 25 calls in 1/6. On explicit `basis=`, the 2-GMM BIC split can also subdivide heavy-tailed or non-Gaussian clouds while keeping null DE calls at zero.
-- **Other nonzero real-data nulls:** Annotated-type TMS 5-perm drops 146.8 to 120.8 (worst split 604); Wilk 3x depth stays at 5 calls; Kong 6k 20x depth stays at 1; default-path `pval_global` calls occur in 20/200 TMS (max 108) and 7/28 pancreas (max 27) splits.
+- **Other nonzero real-data nulls:** Annotated-type TMS 5-perm drops 120.8 to 92.6 (worst split 463); Wilk 3x depth stays at 5 calls; Kong 6k 20x depth stays at 1; default-path `pval_global` calls occur in 25/125 unrestricted TMS shuffles (326 total, max 137 vs 11/125 and 22 total in v0.7.0) and 9/28 pancreas 2v6 splits (max 79 vs 7/28 max 27 in v0.7.0).
 - **Single-gene & shallow-donor edge nulls:** Across 17 Wilk+Kong perms, 1 borderline gene crosses 0.05 (ENSG00000262372, padj 0.0465); Kong 15k 5x calls CYBA symmetrically; the 3 main non-zero pancreas 2v6 splits pair one 2,133-cell donor with a 51–135-cell donor (1–3 cells in a stratum).
 - **Missing stromal & small-cohort tails:** On Kong 5x depth with stromal cells deleted from controls, mean drops 312.7 to 282.2 (max 2,906); on Wilk 3v3 healthy splits, one subgroup split calls 103 genes while 9/10 sit at 0 to 2.
 - **Diffuse & opposed-sign clouds:** Across 20 diffuse-vs-tight seeds false calls drop 4.2x (7.20 to 1.70), and D=48 opposed-sign errors drop 4.6x at 3.0 SD (101 to 22); however, 3.0 SD arm-exclusive diffuse clouds rise (3.25 to 10.50), D=12 opposed-sign rises (8 to 13), and 2.0 SD remains open.
-- **Runtime & companion dispersion overhead:** Raising SQUAREM to 2,000 cycles slows the standalone ASH shrinkage step 1.90x (1,469 to 2,797 ms, separate containers) and adds ~33 s on the core pack (111.8 to 144.5 s); single paired backed Kong CD6 runs in 185.1 vs 179.6 s (+216 MB).
+- **Runtime & memory tradeoffs:** BLAS-dgemv + KKT-gap SQUAREM speeds up bulk DE 1.98x–3.31x and 1M x 300 sparse raw `auto` runs faster than v0.7.0; retaining per-type donor influence matrices for donor-clustered `lfsr` increases peak memory on 200-donor x 20-type `strata_key=` runs (2,711 to 4,570 MB at 180.5 to 170.7 s), and all-row log1p UMI recovery adds ~20 s on 300k log-normalized cells (13.9 to 31.6 s, 1,897 to 2,586 MB).
 - **Large-atlas scaling notes:** In the batched run, v0.6.1 hit the 1,200 s cap on 500k D=200 K=40 while v0.7.0 took 65.6 s; the 122.3 to 95.7 s pair is a dedicated same-container run (10,043 to 10,047 MB), and smaller-state 1M/2M fixtures sit within 2-run range (bench JSON records spread 0.0 for n < 3 runs).
-- **Open constants & geometry scope:** Legacy Ashman D gates are retired; 8 empirical constants and blocking thresholds remain honestly tracked for v0.8.0. Non-convex manifolds and steep step densities can still split; above 32 donors pairwise Hodge uses an O(D * G) star graph; random-intercept blocking assumes exchangeable correlation.
+- **Open constants & geometry scope:** Legacy Ashman D gates are retired; 10 empirical constants and blocking thresholds (including the random-intercept cross-gene dispersion cap) remain honestly tracked for v0.9.0. Non-convex manifolds and steep step densities can still split; above 32 donors pairwise Hodge uses an O(D * G) star graph; random-intercept blocking assumes exchangeable correlation.
 
 ---
 

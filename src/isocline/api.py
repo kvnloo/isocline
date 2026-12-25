@@ -308,6 +308,44 @@ def _discrete_contrast_level_masks(X1: np.ndarray, D: int) -> list[np.ndarray] |
     return None
 
 
+
+def _donor_clustered_marg_se(
+    wn: np.ndarray,
+    sse_v: np.ndarray,
+    infl_stack: np.ndarray | None,
+    se_fallback: np.ndarray,
+    has_m: np.ndarray,
+    n_cl: int,
+    p_eff: int,
+    has_block: bool = False,
+) -> np.ndarray:
+    """EB-moderated donor-clustered marginal SE across K cell states sharing the same donors/blocks."""
+    v_ind = np.maximum(np.sum((wn ** 2) * (np.nan_to_num(sse_v, nan=0.0) ** 2), axis=0), 1e-30)
+    if infl_stack is None or infl_stack.shape[0] != wn.shape[0]:
+        se_cs = np.maximum(np.sum(wn * np.nan_to_num(sse_v, nan=0.0), axis=0), 1e-15)
+        return np.where(has_m, se_cs, se_fallback)
+    norms = np.sqrt(np.sum(infl_stack * infl_stack, axis=1, keepdims=True))
+    u_stack = np.where(norms > 1e-30, infl_stack / np.maximum(norms, 1e-30), 0.0)
+    w_se = wn * np.nan_to_num(sse_v, nan=0.0)
+    agg_u = np.einsum("kg,kdg->dg", w_se, u_stack)
+    v_corr = np.sum(agg_u * agg_u, axis=0)
+    ratio = np.where(has_m & (v_ind > 1e-28), v_corr / np.maximum(v_ind, 1e-28), np.nan)
+    # Count ONLY informative clusters (non-zero influence across any state/gene) so unpaired blocks never inflate df!
+    n_info = int(np.sum(np.any(np.abs(infl_stack) > 1e-30, axis=(0, 2))))
+    if has_block:
+        df_cl = float(max(min(n_info, n_cl) - 1, 1))
+    else:
+        df_cl = float(max(min(n_info, n_cl) - max(p_eff, 1), 1))
+    valid_r = np.isfinite(ratio) & (ratio > 0.0)
+    if int(np.sum(valid_r)) >= 20:
+        eb_r = smyth_phipson_eb(ratio[valid_r], np.full(int(np.sum(valid_r)), df_cl, dtype=np.float64))
+        r_post = np.ones_like(v_ind)
+        r_post[valid_r] = np.maximum(eb_r["s2_post"], 1.0)
+    else:
+        r_post = np.maximum(np.nan_to_num(ratio, nan=1.0), 1.0)
+    v_eb = v_ind * np.maximum(r_post, np.nan_to_num(ratio, nan=1.0))
+    return np.where(has_m, np.sqrt(np.maximum(v_eb, 1e-30)), se_fallback)
+
 def _run_state_geometry_de(
     Y,
     donor_idx: np.ndarray,
@@ -399,16 +437,53 @@ def _run_state_geometry_de(
         K = 1
         chart_diag = {"rank": 0, "nmv": 0, "boundary": np.nan, "n_genes_active": 0}
         geo_diag = {"K": 1, "K_tree": 1, "frame": {"resolved": True}, "tree": []}
+        _is_bin_work = False
     else:
         # 1. Arm-blind donor-conditioned hollow correlation chart + rotation-invariant unimodal tree partition
-        Z_chart, chart_diag = pooled_hollow_chart(Y_work, donor_work, D, chunk_size=chunk_size)
+        _is_bin_work = _is_strictly_binary_matrix(Y_work)
+        if _is_bin_work:
+            if sp.issparse(Y_work) or isinstance(Y_work, np.ndarray):
+                _Y_bin_csr = Y_work.tocsr() if sp.issparse(Y_work) else sp.csr_matrix(Y_work, dtype=np.float32)
+                _df_g = np.asarray(_Y_bin_csr.sum(axis=0)).ravel().astype(np.float64)
+                _idf_g = np.log1p(float(N) / np.maximum(_df_g, 1.0)).astype(np.float32)
+                _Y_part = _Y_bin_csr.multiply(_idf_g[None, :]).tocsr()
+                _L_part = np.asarray(_Y_part.sum(axis=1)).ravel().astype(np.float64)
+            else:
+                # Backed binary matrix: compute document frequency & row totals via streaming chunks (O(chunk) RAM!)
+                _df_g = np.zeros(G, dtype=np.float64)
+                for _, _, _blk in iter_row_chunks(Y_work, chunk_size=chunk_size):
+                    if sp.issparse(_blk):
+                        if _blk.nnz > 0 and bool(np.any(_blk.data == 0)):
+                            _blk = _blk.copy(); _blk.eliminate_zeros()
+                        _df_g += np.bincount(_blk.indices, minlength=G)
+                    else:
+                        _df_g += np.sum(np.asarray(_blk) != 0, axis=0)
+                _idf_g = np.log1p(float(N) / np.maximum(_df_g, 1.0)).astype(np.float32)
+                _L_part = np.zeros(Y_work.shape[0], dtype=np.float64)
+                for _s0, _s1, _blk in iter_row_chunks(Y_work, chunk_size=chunk_size):
+                    if sp.issparse(_blk):
+                        _L_part[_s0:_s1] = np.asarray(_blk.tocsr().multiply(_idf_g[None, :]).sum(axis=1)).ravel()
+                    else:
+                        _L_part[_s0:_s1] = np.asarray(np.asarray(_blk, dtype=np.float32) @ _idf_g, dtype=np.float64)
+                class _BackedColScale:
+                    def __init__(self, base, scale_g):
+                        self._base = base; self._s = scale_g; self.shape = base.shape; self.ndim = 2; self.dtype = np.dtype(np.float32)
+                    def __getitem__(self, idx):
+                        b = self._base[idx]
+                        if sp.issparse(b): return b.tocsr().multiply(self._s[None, :]).tocsr()
+                        return np.asarray(b, dtype=np.float32) * self._s[None, :]
+                _Y_part = _BackedColScale(Y_work, _idf_g)
+        else:
+            _Y_part = Y_work
+            _L_part = L_work
+        Z_chart, chart_diag = pooled_hollow_chart(_Y_part, donor_work, D, chunk_size=chunk_size)
         _V_sc_chart = chart_diag.pop("V_sc", None)
         _blk_same_x = False
         if block_id is not None:
             _, _b_inv_x = np.unique(block_id, return_inverse=True)
             _blk_same_x = not bool(np.any(_within_block_center_design(X, _b_inv_x, int(_b_inv_x.max()) + 1) != 0.0))
         _neff_grp_work = block_id[donor_work] if (block_id is not None and _blk_same_x) else donor_work
-        strata_work, geo_diag = partition_arm_blind(Z_chart, L_work, donor_work, Y_raw=Y_work, V_sc=_V_sc_chart, neff_group=_neff_grp_work)
+        strata_work, geo_diag = partition_arm_blind(Z_chart, _L_part, donor_work, Y_raw=_Y_part, V_sc=_V_sc_chart, neff_group=_neff_grp_work)
         del _V_sc_chart
         K = int(geo_diag["K"])
         if n_zero_dropped > 0:
@@ -540,21 +615,37 @@ def _run_state_geometry_de(
         _u_blk, cl_id_glob = np.unique(block_id, return_inverse=True)
         n_cl_glob = int(len(_u_blk))
 
+    _bin_pava_map = (
+        _compute_binary_pava_stratum_offsets(Y_work, donor_work, D, strata_work, val_k)
+        if (_is_bin_work and N > 0) else None
+    )
     for k in val_k:
-        C_in = C_kdg[k]
-        L_in = L_kd[k]
-        kap_in = st_all["kappa"][k]
-        rho_in = st_all["rho"][k]
-        psi_in = st_all["psi_cell"][k]
+        if _bin_pava_map is not None and int(k) in _bin_pava_map:
+            C_in, L_in, _off_bin = _bin_pava_map[int(k)]
+            kap_in = np.ones(D, dtype=np.float64)
+            rho_in = np.where(L_in > 0, 1.0 / np.maximum(L_in, 1.0), 1.0)
+            psi_in = np.zeros(G, dtype=np.float64)
+            off_in = _off_bin if off_dg is None else (_off_bin + off_dg)
+            gam_ov = np.zeros(D, dtype=np.float64)
+            kap_dg_k = None
+        else:
+            C_in = C_kdg[k]
+            L_in = L_kd[k]
+            kap_in = st_all["kappa"][k]
+            rho_in = st_all["rho"][k]
+            psi_in = st_all["psi_cell"][k]
+            off_in = off_dg
+            gam_ov = None
+            kap_dg_k = None
+            if st_all.get("kappa_kg") is not None and st_all.get("depth_ratio_kd") is not None:
+                kap_dg_k = np.maximum(1.0 + st_all["depth_ratio_kd"][k][:, None] * (st_all["kappa_kg"][k][None, :] - 1.0), 1.0)
 
         X_k, X0_k, X1_k, _df_k = stratum_designs.get(int(k), (X, X0, X1, max(D - X.shape[1], 1)))
         sup_p_list.append(int(X_k.shape[1]))
-        kap_dg_k = None
-        if st_all.get("kappa_kg") is not None and st_all.get("depth_ratio_kd") is not None:
-            kap_dg_k = np.maximum(1.0 + st_all["depth_ratio_kd"][k][:, None] * (st_all["kappa_kg"][k][None, :] - 1.0), 1.0)
         am = fit_isocline_atom(
             C_in, L_in, kap_in, rho_in, psi_in,
-            X_k, X0_k, X1_k, block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg, kappa_dg=kap_dg_k,
+            X_k, X0_k, X1_k, block_id=block_id, offset_dg=off_in, weights_dg=wt_dg, kappa_dg=kap_dg_k,
+            gamma_override=gam_ov,
             lfc_threshold=float(lfc_threshold), run_shrink=(compute_stratum_shrink or n_sup == 1),
             warn_low_df=(n_sup == 1), return_influence=(n_sup > 1 and q == 1),
             cluster_id=cl_id_glob, n_clusters=n_cl_glob, backend=backend,
@@ -626,9 +717,15 @@ def _run_state_geometry_de(
         stat_out = _tie_avg(STAT_mat, 0.0)
         lfsr_out = _tie_avg(LFSR_mat, np.nan) if (q == 1 and compute_stratum_shrink) else np.full(G, np.nan)
 
-        # Calibrated donor-clustered equal-weight (1/K_sup) cross-state global summary (q == 1).
-        # Primary inference remains pval / padj (Bonferroni across supported states + BH).
-        if q == 1 and len(INFL_list) == n_sup:
+        # Calibrated cross-state global summary: for strictly binary 0/1 inputs, aggregate per-stratum counts
+        # and per-stratum PAVA expected exposures per donor before fitting one donor-level model (zero Firth accumulation);
+        # otherwise use the donor-clustered equal-weight (1/K_sup) cross-state influence summary (q == 1).
+        if _bin_pava_map is not None and n_sup > 1:
+            _bg_auto = _fit_summed_binary_pava_global(
+                _bin_pava_map, val_k, D, G, X, X0, X1, block_id, off_dg, wt_dg, float(lfc_threshold), backend,
+            )
+            p_global = np.where(_bg_auto["tested"], _bg_auto["pval"], 1.0)
+        elif q == 1 and len(INFL_list) == n_sup:
             from .math_core import smyth_phipson_eb
             valid_g = TEST_mat & np.isfinite(SE_mat) & (SE_mat > 1e-12) & np.isfinite(LFC_mat)
             w_raw = valid_g.astype(np.float64)
@@ -677,17 +774,44 @@ def _run_state_geometry_de(
             p_global = p_out.copy()
 
     padj = _bh_tested_only(p_out, tested_any)
-    p_disp_auto, q_disp_auto = fit_companion_dispersion_test(st_all, valid_strata, X, X0.shape[1], tested_any, block_id=block_id, X_raw=X_raw, L_raw=L_raw)
+    if _is_bin_work:
+        p_disp_auto = np.full(G, np.nan, dtype=np.float64)
+        q_disp_auto = np.full(G, np.nan, dtype=np.float64)
+    else:
+        p_disp_auto, q_disp_auto = fit_companion_dispersion_test(st_all, valid_strata, X, X0.shape[1], tested_any, block_id=block_id, X_raw=X_raw, L_raw=L_raw)
+    marg_lfc_auto = lfc_out
+    marg_se_auto = se_out
+    marg_lfcs_auto = lfcs_out
+    marg_lfsr_auto = lfsr_out
+    if len(val_k) >= 2 and q == 1:
+        cell_cnt_k = np.bincount(strata[strata >= 0], minlength=K).astype(np.float64)[val_k]
+        if float(cell_cnt_k.sum()) > 0.0:
+            w_cell_k = cell_cnt_k / float(cell_cnt_k.sum())
+            slfc_v = stratum_lfc[val_k]
+            sse_v = stratum_se[val_k]
+            sdf_v = stratum_df[val_k]
+            fin_sl = np.isfinite(slfc_v) & np.isfinite(sse_v) & (sse_v > 0.0)
+            w_den = np.sum(np.where(fin_sl, w_cell_k[:, None], 0.0), axis=0)
+            has_m = w_den > 0.0
+            wn = np.where(fin_sl & has_m[None, :], w_cell_k[:, None] / np.maximum(w_den[None, :], 1e-12), 0.0)
+            marg_lfc_auto = np.where(has_m, np.sum(wn * np.nan_to_num(slfc_v, nan=0.0), axis=0), lfc_out)
+            _infl_arr = np.stack(INFL_list, axis=0) if len(INFL_list) == len(val_k) else None
+            marg_se_auto = _donor_clustered_marg_se(wn, sse_v, _infl_arr, se_out, has_m, int(len(np.unique(block_id))) if block_id is not None else int(D), int(X.shape[1]), has_block=(block_id is not None))
+            marg_df_auto = np.where(has_m, np.sum(wn * np.nan_to_num(sdf_v, nan=1.0), axis=0), np.full(G, 10.0))
+            if compute_stratum_shrink or np.any(has_m):
+                sh_m, _, lf_m = asymmetric_ash_shrink(marg_lfc_auto, marg_se_auto, np.maximum(marg_df_auto, 0.5), symmetric=True)
+                marg_lfcs_auto = np.where(has_m, sh_m, lfcs_out)
+                marg_lfsr_auto = np.where(has_m, lf_m, lfsr_out)
     table = pd.DataFrame({
         "gene": gene_names,
-        "log2fc": lfc_out,
-        "log2fc_shrunk": lfcs_out,
+        "log2fc": marg_lfc_auto,
+        "log2fc_shrunk": marg_lfcs_auto,
         "peak_log2fc": lfc_out,
-        "se": se_out,
+        "se": marg_se_auto,
         "stat": stat_out,
         "pval": p_out,
         "padj": padj,
-        "lfsr": lfsr_out,
+        "lfsr": marg_lfsr_auto,
         "pval_global": p_global,
         "pval_smooth": np.ones(G, dtype=np.float64),
         "pval_rare": p_out,
@@ -751,6 +875,500 @@ def _run_state_geometry_de(
     )
 
 
+def _pava_isotonic_1d(y: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """Exact O(B) Pool-Adjacent-Violators Algorithm (non-decreasing weighted isotonic regression, zero external deps)."""
+    n = len(y)
+    vals = []
+    wts = []
+    lens = []
+    for i in range(n):
+        wi = float(w[i])
+        if wi <= 0.0:
+            vals.append(float(y[i])); wts.append(0.0); lens.append(1)
+            continue
+        vi = float(y[i])
+        li = 1
+        while vals and vals[-1] > vi:
+            wp = wts.pop(); vp = vals.pop(); lp = lens.pop()
+            wt = wp + wi
+            vi = (vp * wp + vi * wi) / wt if wt > 0.0 else 0.5 * (vp + vi)
+            wi = wt
+            li += lp
+        vals.append(vi); wts.append(wi); lens.append(li)
+    out = np.empty(n, dtype=np.float64)
+    pos = 0
+    for v, l in zip(vals, lens):
+        out[pos:pos + l] = v
+        pos += l
+    return out
+
+
+def _row_umi_step_1d(z: np.ndarray) -> float:
+    """Scale-free 1-UMI step estimator s_i = min(min(z), min_pos_diff(sort(z))), filtering float32 rounding jitter."""
+    s_min = float(z.min())
+    if s_min <= 0.0:
+        return 0.0
+    if z.size >= 2:
+        zs = np.sort(z)
+        dz = np.diff(zs)
+        pos_dz = dz[dz > 1e-4 * np.maximum(zs[:-1], 1e-12)]
+        if pos_dz.size > 0:
+            d_min = float(pos_dz.min())
+            if d_min < s_min:
+                s_min = d_min
+    return s_min
+
+
+def _invert_csr_chunk_umi(blk_csr: sp.csr_matrix, is_logged: bool) -> sp.csr_matrix:
+    """Invert a single CSR row chunk of log1p- or library-normalized UMI counts back to float32 integer UMI counts."""
+    if blk_csr.nnz == 0:
+        return blk_csr
+    if bool(np.any(blk_csr.data == 0)):
+        blk_csr = blk_csr.copy()
+        blk_csr.eliminate_zeros()
+        if blk_csr.nnz == 0:
+            return blk_csr
+    n_r = blk_csr.shape[0]
+    new_data = np.empty(blk_csr.nnz, dtype=np.float32)
+    indptr = blk_csr.indptr
+    data = blk_csr.data
+    for r in range(n_r):
+        p0, p1 = int(indptr[r]), int(indptr[r + 1])
+        if p1 <= p0:
+            continue
+        d_row = data[p0:p1].astype(np.float64)
+        z = np.expm1(d_row) if is_logged else d_row
+        step = _row_umi_step_1d(z)
+        new_data[p0:p1] = np.rint(z / step).astype(np.float32) if step > 0.0 else 0.0
+    return sp.csr_matrix((new_data, blk_csr.indices.copy(), indptr.copy()), shape=blk_csr.shape)
+
+
+class _BackedRecoveredMatrix:
+    """Streaming row-slice wrapper for backed h5ad/Zarr matrices whose UMI counts are recovered chunk-by-chunk."""
+    def __init__(self, base, is_logged: bool):
+        self._base = base
+        self._is_logged = bool(is_logged)
+        self.shape = base.shape
+        self.ndim = 2
+        self.dtype = np.dtype(np.float32)
+
+    def __getitem__(self, idx):
+        blk = self._base[idx]
+        if sp.issparse(blk):
+            return _invert_csr_chunk_umi(blk.tocsr(), self._is_logged)
+        arr = np.asarray(blk)
+        if arr.ndim == 2:
+            return _invert_csr_chunk_umi(sp.csr_matrix(arr, dtype=np.float64), self._is_logged)
+        return arr
+
+
+def _fit_summed_binary_pava_global(
+    bin_pava_map: dict,
+    val_k: np.ndarray,
+    D: int,
+    G: int,
+    X: np.ndarray,
+    X0: np.ndarray,
+    X1: np.ndarray,
+    block_id: np.ndarray | None,
+    off_dg: np.ndarray | None,
+    wt_dg: np.ndarray | None,
+    lfc_threshold: float,
+    backend: str,
+) -> dict:
+    """Sum per-stratum binary counts and per-stratum PAVA expected exposures across supported strata per donor
+    before fitting one donor-level NB-GLM. Preserves exact cell-type-conditioned PAVA depth adjustment while
+    preventing multi-stratum Firth separation bias accumulation in global summaries."""
+    C_tot = np.zeros((D, G), dtype=np.float64)
+    E_tot = np.zeros((D, G), dtype=np.float64)
+    L_tot = np.zeros(D, dtype=np.float64)
+    for k in val_k:
+        k_i = int(k)
+        if k_i not in bin_pava_map:
+            continue
+        Ck, Lk, offk = bin_pava_map[k_i]
+        C_tot += Ck
+        L_tot += Lk
+        nk_tot = float(Lk.sum())
+        if nk_tot >= 4.0:
+            ct_g = Ck.sum(axis=0)
+            ex_k = (ct_g >= 1.0) & (ct_g <= nk_tot - 1.0)
+            if np.any(ex_k):
+                E_tot[:, ex_k] += Lk[:, None] * np.exp(offk[:, ex_k])
+    off_tot = np.zeros((D, G), dtype=np.float64)
+    em = (L_tot[:, None] > 0.0) & (E_tot > 0.0)
+    off_tot[em] = np.log(np.maximum(E_tot[em], 1e-12) / np.maximum(L_tot[:, None].repeat(G, axis=1)[em], 1.0))
+    if off_dg is not None:
+        off_tot = off_tot + off_dg
+    kap_tot = np.ones(D, dtype=np.float64)
+    rho_tot = np.where(L_tot > 0.0, 1.0 / np.maximum(L_tot, 1.0), 1.0)
+    psi_tot = np.zeros(G, dtype=np.float64)
+    out_b = fit_isocline_atom(
+        C_tot, L_tot, kap_tot, rho_tot, psi_tot,
+        X, X0, X1, block_id=block_id, offset_dg=off_tot, weights_dg=wt_dg,
+        gamma_override=np.zeros(D, dtype=np.float64),
+        lfc_threshold=float(lfc_threshold), run_shrink=True,
+        warn_low_df=False, backend=backend,
+    )
+    out_b["n_donors_used"] = int(np.sum(L_tot > 0.0))
+    return out_b
+
+
+def _is_strictly_binary_matrix(Y) -> bool:
+    """Detect strictly binary 0/1 presence-absence count matrices in O(chunk) memory with immediate fast-exit."""
+    if sp.issparse(Y):
+        if Y.nnz == 0:
+            return False
+        d = Y.data
+        any_nz = False
+        for s0 in range(0, d.size, 1_000_000):
+            dc = d[s0:min(s0 + 1_000_000, d.size)]
+            if not bool(np.all(np.isfinite(dc))):
+                return False
+            nz = dc[dc != 0]
+            if nz.size > 0:
+                any_nz = True
+                if not bool(np.all(np.abs(nz - 1.0) <= 1e-6)):
+                    return False
+        return any_nz
+    if isinstance(Y, np.ndarray):
+        if Y.ndim != 2 or Y.size == 0:
+            return False
+        if not bool(np.all(np.isfinite(Y))):
+            return False
+        nz = Y[Y != 0]
+        if nz.size == 0:
+            return False
+        return bool(np.all(np.abs(nz - 1.0) <= 1e-6))
+    # Backed AnnData CSRDataset / CSCDataset / h5py.Dataset / Zarr: stream row chunks with O(chunk) memory!
+    if hasattr(Y, "shape") and len(Y.shape) == 2 and Y.shape[0] > 0 and Y.shape[1] > 0:
+        any_nz = False
+        for _, _, blk in iter_row_chunks(Y, chunk_size=16384):
+            if sp.issparse(blk):
+                d = blk.data
+                if d.size == 0:
+                    continue
+                if not bool(np.all(np.isfinite(d))):
+                    return False
+                nz = d[d != 0]
+            else:
+                arr = np.asarray(blk)
+                if not bool(np.all(np.isfinite(arr))):
+                    return False
+                nz = arr[arr != 0]
+            if nz.size == 0:
+                continue
+            any_nz = True
+            if not bool(np.all(np.abs(nz - 1.0) <= 1e-6)):
+                return False
+        return any_nz
+    return False
+
+
+def _compute_binary_pava_stratum_offsets(
+    Y_in,
+    donor_idx: np.ndarray,
+    D: int,
+    strata: np.ndarray,
+    val_k: np.ndarray,
+    n_bins: int = 16,
+) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Arm-blind continuous piecewise-linear pooled PAVA expected binary counts E_{kdg} per identifiable stratum.
+
+    Supports in-memory CSR/dense AND backed h5ad/Zarr inputs via chunked streaming. Handles nk < 4 cleanly without KeyError.
+    Strictly row- and column-permutation invariant.
+    """
+    N, G = Y_in.shape
+    is_inmem_sp = sp.issparse(Y_in)
+    is_inmem_dense = isinstance(Y_in, np.ndarray)
+    if is_inmem_sp:
+        Y_csr = Y_in.tocsr() if not (sp.isspmatrix_csr(Y_in) or isinstance(Y_in, sp.csr_array)) else Y_in
+        if Y_csr.nnz > 0 and bool(np.any(Y_csr.data == 0)):
+            Y_csr = Y_csr.copy()
+            Y_csr.eliminate_zeros()
+        nnz_i = np.diff(Y_csr.indptr).astype(np.float64)
+    elif is_inmem_dense:
+        Y_csr = sp.csr_matrix(Y_in, dtype=np.float32)
+        if Y_csr.nnz > 0 and bool(np.any(Y_csr.data == 0)):
+            Y_csr.eliminate_zeros()
+        nnz_i = np.diff(Y_csr.indptr).astype(np.float64)
+    else:
+        # Backed streaming: compute per-cell nnz in O(chunk) memory!
+        Y_csr = None
+        nnz_i = np.zeros(N, dtype=np.float64)
+        for s0, s1, blk in iter_row_chunks(Y_in, chunk_size=16384):
+            if sp.issparse(blk):
+                if blk.nnz > 0 and bool(np.any(blk.data == 0)):
+                    blk = blk.copy(); blk.eliminate_zeros()
+                nnz_i[s0:s1] = np.diff(blk.indptr).astype(np.float64)
+            else:
+                nnz_i[s0:s1] = np.sum(np.asarray(blk) != 0, axis=1).astype(np.float64)
+
+    nnz_safe = np.clip(nnz_i, 0.5, max(float(G) - 0.5, 0.5))
+    log_nnz = np.log(nnz_safe)
+    out = {}
+    for k in val_k:
+        k_int = int(k)
+        mk = np.flatnonzero(strata == k_int)
+        nk = int(len(mk))
+        C_dg = np.zeros((D, G), dtype=np.float64)
+        dk = donor_idx[mk]
+        L_d_k = np.bincount(dk, minlength=D).astype(np.float64)
+        if nk < 4:
+            # Populate exact binary counts cleanly even for tiny strata (fixes 3-row binary KeyError!)
+            if nk > 0:
+                if Y_csr is not None:
+                    Xk_s = Y_csr[mk]
+                    for d_o in np.flatnonzero(L_d_k > 0):
+                        C_dg[d_o] = np.asarray(Xk_s[dk == d_o].sum(axis=0)).ravel()
+                else:
+                    for r_pos, d_o in zip(mk, dk):
+                        row_v = Y_in[int(r_pos):int(r_pos) + 1]
+                        C_dg[int(d_o)] += (np.asarray(row_v.sum(axis=0)).ravel() if sp.issparse(row_v) else np.asarray(row_v).ravel())
+            out[k_int] = (C_dg, L_d_k, np.zeros((D, G), dtype=np.float64))
+            continue
+
+        if Y_csr is not None:
+            Xk = Y_csr[mk]
+            y_tot = np.asarray(Xk.sum(axis=0)).ravel().astype(np.float64)
+        else:
+            # Backed streaming: build per-stratum CSR cleanly in chunks
+            blks_k = []
+            for s0, s1, blk in iter_row_chunks(Y_in, chunk_size=16384):
+                loc = np.flatnonzero(strata[s0:s1] == k_int)
+                if loc.size == 0:
+                    continue
+                b_sub = blk[loc] if sp.issparse(blk) else sp.csr_matrix(np.asarray(blk)[loc], dtype=np.float32)
+                if b_sub.nnz > 0 and bool(np.any(b_sub.data == 0)):
+                    b_sub = b_sub.copy(); b_sub.eliminate_zeros()
+                blks_k.append(b_sub.tocsr())
+            Xk = sp.vstack(blks_k, format="csr") if blks_k else sp.csr_matrix((0, G), dtype=np.float32)
+            y_tot = np.asarray(Xk.sum(axis=0)).ravel().astype(np.float64)
+
+        lnz_k = log_nnz[mk]
+        # TD-042 boundary guard: exclude all-zero and all-ones (nnz_g == nk) genes cleanly from rate inversion
+        expr = (y_tot >= 1.0) & (y_tot <= float(nk) - 1.0)
+        E_dg = np.zeros((D, G), dtype=np.float64)
+        ok_d = np.flatnonzero(L_d_k > 0)
+        if not np.any(expr) or len(ok_d) < 2:
+            out[k_int] = (C_dg, L_d_k, np.zeros((D, G), dtype=np.float64))
+            continue
+        Xke = Xk[:, expr].tocsr()
+        Ge = int(Xke.shape[1])
+        nb = min(n_bins, max(nk // 4, 2))
+        p_edges = np.quantile(lnz_k, np.linspace(0.0, 1.0, nb + 1))
+        pb_id = np.clip(np.searchsorted(p_edges[1:-1], lnz_k), 0, nb - 1)
+        pb_cnt = np.bincount(pb_id, minlength=nb).astype(np.float64)
+        pb_x = np.array([float(np.mean(lnz_k[pb_id == bi])) if pb_cnt[bi] > 0 else np.nan for bi in range(nb)])
+        pb_ok = (pb_cnt >= 1.0) & np.isfinite(pb_x)
+        Y_pb = np.zeros((nb, Ge), dtype=np.float64)
+        for bi in range(nb):
+            if pb_cnt[bi] > 0:
+                Y_pb[bi] = np.asarray(Xke[pb_id == bi].sum(axis=0)).ravel()
+        ux, inv_ux = np.unique(pb_x[pb_ok], return_inverse=True)
+        w_u = np.bincount(inv_ux, weights=pb_cnt[pb_ok], minlength=len(ux))
+        Y_u = np.zeros((len(ux), Ge), dtype=np.float64)
+        Y_pb_ok = Y_pb[pb_ok]
+        for ii_u in range(len(inv_ux)):
+            Y_u[inv_ux[ii_u]] += Y_pb_ok[ii_u]
+        p_emp = Y_u / np.maximum(w_u[:, None], 1.0)
+        iso_q = np.empty((len(ux), Ge), dtype=np.float64)
+        for gi in range(Ge):
+            iso_q[:, gi] = np.clip(_pava_isotonic_1d(p_emp[:, gi], w_u), 1e-6, 1.0 - 1e-6)
+
+        E_e = np.zeros((D, Ge), dtype=np.float64)
+        C_e = np.zeros((D, Ge), dtype=np.float64)
+        if len(ux) >= 2:
+            j_hi = np.clip(np.searchsorted(ux, lnz_k, side="right"), 1, len(ux) - 1)
+            j_lo = j_hi - 1
+            dx = np.maximum(ux[j_hi] - ux[j_lo], 1e-12)
+            t_c = np.clip((lnz_k - ux[j_lo]) / dx, 0.0, 1.0)
+            for d_orig in ok_d:
+                rd = np.flatnonzero(dk == d_orig)
+                C_e[d_orig] = np.asarray(Xke[rd].sum(axis=0)).ravel()
+                w_kn = (
+                    np.bincount(j_lo[rd], weights=1.0 - t_c[rd], minlength=len(ux))
+                    + np.bincount(j_hi[rd], weights=t_c[rd], minlength=len(ux))
+                )
+                E_e[d_orig] = w_kn @ iso_q
+        else:
+            for d_orig in ok_d:
+                rd = np.flatnonzero(dk == d_orig)
+                C_e[d_orig] = np.asarray(Xke[rd].sum(axis=0)).ravel()
+                E_e[d_orig] = float(len(rd)) * iso_q[0]
+        C_dg[:, expr] = C_e
+        E_dg[:, expr] = E_e
+        off_dg = np.zeros((D, G), dtype=np.float64)
+        em = (L_d_k[:, None] > 0.0) & (E_dg > 0.0)
+        off_dg[em] = np.log(np.maximum(E_dg[em], 1e-12) / np.maximum(L_d_k[:, None].repeat(G, axis=1)[em], 1.0))
+        out[k_int] = (C_dg, L_d_k, off_dg)
+    return out
+
+
+def _maybe_recover_log1p_umi_counts(Y):
+    """Exact ALL-ROW-validated scale-free inversion of normalize_total(S) + log1p, log1p(raw_counts), OR unlogged
+    normalize_total(S) back to raw UMI counts across sparse, dense, AND backed h5ad/Zarr matrices.
+
+    Validates EVERY non-empty row (>= 3 nonzeros) across the full matrix before converting so mixed UMI + TPM
+    matrices never corrupt non-UMI rows. Non-invertible continuous matrices (e.g., TPM, log2(x+1), log TPM, or
+    mixed matrices) fail the all-row integrality certificate and are returned untouched.
+    """
+    is_sp = sp.issparse(Y)
+    is_dense = isinstance(Y, np.ndarray)
+    is_backed = (not is_sp) and (not is_dense)
+    if is_dense:
+        if Y.ndim != 2 or Y.size == 0 or not np.issubdtype(Y.dtype, np.floating):
+            return Y, False
+        if not bool(np.all(np.isfinite(Y))) or float(Y.min()) < 0.0:
+            return Y, False
+        nz_vals = Y[Y > 0]
+        if nz_vals.size == 0:
+            return Y, False
+        frac_ni = float(np.mean(np.abs(nz_vals - np.rint(nz_vals)) > 1e-4))
+        max_nz = float(nz_vals.max())
+        Y_csr = sp.csr_matrix(Y, dtype=np.float64)
+    elif is_sp:
+        Y_csr = Y.tocsr() if not (sp.isspmatrix_csr(Y) or isinstance(Y, sp.csr_array)) else Y
+        if Y_csr.nnz == 0 or not np.issubdtype(Y_csr.data.dtype, np.floating):
+            return Y, False
+        # O(chunk) streaming scan (<= 8 MB peak RAM, zero full-nnz float64 allocation!)
+        d_raw = Y_csr.data
+        n_nz_tot = 0
+        n_ni_tot = 0
+        has_exp_zero = False
+        max_nz = 0.0
+        for s0 in range(0, d_raw.size, 1_000_000):
+            dc = d_raw[s0:min(s0 + 1_000_000, d_raw.size)]
+            if not bool(np.all(np.isfinite(dc))) or float(dc.min()) < 0.0:
+                return Y, False
+            nz = dc[dc != 0]
+            if nz.size != dc.size:
+                has_exp_zero = True
+            if nz.size == 0:
+                continue
+            n_nz_tot += int(nz.size)
+            n_ni_tot += int(np.sum(np.abs(nz - np.rint(nz)) > 1e-4))
+            cm = float(nz.max())
+            if cm > max_nz:
+                max_nz = cm
+        if n_nz_tot == 0:
+            return Y, False
+        frac_ni = float(n_ni_tot) / float(n_nz_tot)
+        # Fast O(1) pre-check on raw integer sparse matrices (frac_ni < 0.05):
+        # unlogged normalize_total(S) MUST have constant row sums across non-empty rows!
+        if frac_ni < 0.05:
+            _rs_chk = np.asarray(Y_csr.sum(axis=1)).ravel()
+            _rs_pos = _rs_chk[_rs_chk > 0.0]
+            if _rs_pos.size >= 5:
+                _med_c = float(np.median(_rs_pos))
+                if float(np.mean(np.abs(_rs_pos - _med_c) <= 0.02 * max(_med_c, 1e-12))) < 0.90:
+                    return Y, False
+        if has_exp_zero:
+            Y_csr = Y_csr.copy()
+            Y_csr.eliminate_zeros()
+    else:
+        if not (hasattr(Y, "shape") and len(Y.shape) == 2 and Y.shape[0] > 0 and Y.shape[1] > 0):
+            return Y, False
+        if hasattr(Y, "dtype") and not np.issubdtype(np.dtype(Y.dtype), np.floating):
+            return Y, False
+        # Fast chunked summary pass over backed matrix for finiteness, non-negativity, frac_ni, max_nz
+        n_nz_tot = 0
+        n_ni_tot = 0
+        max_nz = 0.0
+        for _, _, blk in iter_row_chunks(Y, chunk_size=16384):
+            d = blk.data if sp.issparse(blk) else np.asarray(blk).ravel()
+            if d.size == 0:
+                continue
+            if not np.issubdtype(d.dtype, np.floating):
+                return Y, False
+            if not bool(np.all(np.isfinite(d))) or float(d.min()) < 0.0:
+                return Y, False
+            nz = d[d > 0]
+            if nz.size == 0:
+                continue
+            n_nz_tot += int(nz.size)
+            n_ni_tot += int(np.sum(np.abs(nz - np.rint(nz)) > 1e-4))
+            m_b = float(nz.max())
+            if m_b > max_nz:
+                max_nz = m_b
+        if n_nz_tot == 0:
+            return Y, False
+        frac_ni = float(n_ni_tot) / float(n_nz_tot)
+        Y_csr = None
+
+    # Candidate modes: (1) log1p-normalized (max <= 20), (2) unlogged normalize_total(S) (requires constant row sums S!)
+    cands = ([True, False] if max_nz <= 20.0 else [False]) if frac_ni >= 0.05 else [False]
+    chosen_logged = None
+
+    def _validate_all_rows(is_logged: bool) -> bool:
+        n_eval = 0
+        n_pass = 0
+        n_step_gt1 = 0
+        row_sums = []
+        chunks_it = [(0, Y_csr.shape[0], Y_csr)] if (Y_csr is not None) else iter_row_chunks(Y, chunk_size=16384)
+        for _, _, blk in chunks_it:
+            b_csr = blk.tocsr() if sp.issparse(blk) else sp.csr_matrix(np.asarray(blk), dtype=np.float64)
+            if b_csr.nnz > 0 and bool(np.any(b_csr.data == 0)):
+                b_csr = b_csr.copy(); b_csr.eliminate_zeros()
+            indp = b_csr.indptr
+            dat = b_csr.data
+            for r in range(b_csr.shape[0]):
+                p0, p1 = int(indp[r]), int(indp[r + 1])
+                if p1 - p0 < 3:
+                    continue
+                d_row = dat[p0:p1].astype(np.float64)
+                if not is_logged:
+                    row_sums.append(float(np.sum(d_row)))
+                z = np.expm1(d_row) if is_logged else d_row
+                if not bool(np.all(np.isfinite(z))):
+                    return False
+                step = _row_umi_step_1d(z)
+                if step <= 0.0:
+                    return False
+                n_eval += 1
+                if step > 1.01:
+                    n_step_gt1 += 1
+                q = z / step
+                if float(np.mean(np.abs(q - np.rint(q)) < np.minimum(0.15, 5e-3 + 5e-4 * np.abs(q)))) >= 0.95:
+                    n_pass += 1
+                else:
+                    # Strict 100% all-row integrality: reject immediately if ANY non-empty row fails (zero TPM row corruption!)
+                    return False
+        if n_eval < 5:
+            return False
+        if not is_logged:
+            rs_arr = np.asarray(row_sums, dtype=np.float64)
+            med_s = float(np.median(rs_arr))
+            if med_s <= 0.0 or float(np.mean(np.abs(rs_arr - med_s) <= 0.02 * med_s)) < 0.99:
+                return False
+            # For integer-valued unlogged float matrices (frac_ni < 0.05), only invert when median step > 1.01
+            if frac_ni < 0.05 and float(n_step_gt1) / float(n_eval) < 0.50:
+                return False
+        return True
+
+    for is_logged in cands:
+        if _validate_all_rows(is_logged):
+            chosen_logged = is_logged
+            break
+
+    if chosen_logged is None:
+        return Y, False
+
+    kind_msg = (
+        "log1p-normalized UMI counts; inverted each cell via expm1(X) / row_step"
+        if chosen_logged
+        else "library-size-normalized UMI counts; inverted each cell via X / row_step"
+    )
+    warnings.warn(
+        f"Detected {kind_msg} back to raw UMI counts for depth-invariant count modeling. Pass raw UMI counts directly when available.",
+        UserWarning,
+        stacklevel=3,
+    )
+    if is_backed:
+        return _BackedRecoveredMatrix(Y, chosen_logged), True
+    Y_rec = _invert_csr_chunk_umi(Y_csr, chosen_logged)
+    return (Y_rec if is_sp else Y_rec.toarray()), True
+
 def de(
     adata,
     donor_key: str,
@@ -792,16 +1410,17 @@ def de(
     t0 = time.perf_counter()
     b = resolve_backend(backend)
     Y = canonicalize_sparse_checked(adata.layers[layer] if layer is not None else adata.X)
+    Y, _ = _maybe_recover_log1p_umi_counts(Y)
     N, G = Y.shape
     gene_names = _deduplicate_names([str(g) for g in adata.var_names])
     obs_names = adata.obs_names
 
     if donor_key not in adata.obs.columns:
         raise ValueError(f"donor_key {donor_key!r} not found in adata.obs.")
-    if adata.obs[donor_key].isna().any():
-        raise ValueError(f"donor_key {donor_key!r} contains missing (NaN) values.")
     if int((adata.obs.columns == donor_key).sum()) > 1:
         raise ValueError(f"donor_key column {donor_key!r} is duplicated in adata.obs; deduplicate column names first.")
+    if adata.obs[donor_key].isna().any():
+        raise ValueError(f"donor_key {donor_key!r} contains missing (NaN) values.")
     donor_col = adata.obs[donor_key]
 
     if donor_metadata is None:
@@ -903,13 +1522,27 @@ def de(
         kap_dg_0 = None
         if st.get("kappa_kg") is not None and st.get("depth_ratio_kd") is not None:
             kap_dg_0 = np.maximum(1.0 + st["depth_ratio_kd"][0][:, None] * (st["kappa_kg"][0][None, :] - 1.0), 1.0)
-        res = fit_isocline_atom(
-            st["C"][0], st["L"][0], st["kappa"][0], st["rho"][0], st["psi_cell"][0],
-            X, X0, X1, block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg, kappa_dg=kap_dg_0,
-            lfc_threshold=float(lfc_threshold), run_shrink=True, warn_low_df=True, backend=b,
-        )
+        _is_bin_bnone = _is_strictly_binary_matrix(Y)
+        if _is_bin_bnone:
+            _bp = _compute_binary_pava_stratum_offsets(Y, donor_idx, D, np.zeros(N, dtype=np.int64), np.array([0], dtype=np.int64))
+            _Cb, _Lb, _ob = _bp[0]
+            res = fit_isocline_atom(
+                _Cb, _Lb, np.ones(D, dtype=np.float64), np.where(_Lb > 0, 1.0 / np.maximum(_Lb, 1.0), 1.0),
+                np.zeros(G, dtype=np.float64), X, X0, X1, block_id=block_id,
+                offset_dg=(_ob if off_dg is None else (_ob + off_dg)), weights_dg=wt_dg,
+                gamma_override=np.zeros(D, dtype=np.float64),
+                lfc_threshold=float(lfc_threshold), run_shrink=True, warn_low_df=True, backend=b,
+            )
+            p_disp_bnone = np.full(G, np.nan, dtype=np.float64)
+            q_disp_bnone = np.full(G, np.nan, dtype=np.float64)
+        else:
+            res = fit_isocline_atom(
+                st["C"][0], st["L"][0], st["kappa"][0], st["rho"][0], st["psi_cell"][0],
+                X, X0, X1, block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg, kappa_dg=kap_dg_0,
+                lfc_threshold=float(lfc_threshold), run_shrink=True, warn_low_df=True, backend=b,
+            )
+            p_disp_bnone, q_disp_bnone = fit_companion_dispersion_test(st, np.array([True]), X, X0.shape[1], res["tested"], block_id=block_id, X_raw=X_raw_d, L_raw=L_raw_d)
         padj = _bh_tested_only(res["pval"], res["tested"])
-        p_disp_bnone, q_disp_bnone = fit_companion_dispersion_test(st, np.array([True]), X, X0.shape[1], res["tested"], block_id=block_id, X_raw=X_raw_d, L_raw=L_raw_d)
         table = pd.DataFrame({
             "gene": gene_names,
             "log2fc": res["log2fc"], "log2fc_shrunk": res["log2fc_shrunk"],
@@ -1089,7 +1722,7 @@ def de(
     gamma_k = np.zeros((Kv, D), dtype=np.float64)
     v_donor_k = np.zeros((Kv, D), dtype=np.float64)
     tau2_k = np.full((Kv, G), 0.05, dtype=np.float64)
-    k4_list, geff_list = [], []
+    k4_list, geff_list, infl_marg_list = [], [], []
     block_mode_stratum = "none"
     if block_id is not None and Kv > 0:
         _, d_obs, blk_obs = stratum_block_observations(L_kd, val_k, cl_id)
@@ -1101,23 +1734,46 @@ def de(
     ran_k = np.zeros(max(Kv, 1), dtype=bool)
     am_single = None
 
+    _is_bin_sup = _is_strictly_binary_matrix(Y)
+    _bin_pava_sup = None
+    if _is_bin_sup and Kv > 0:
+        _bin_pava_sup = _compute_binary_pava_stratum_offsets(Y, donor_idx, D, strata, val_k)
+
     for i_m, k in enumerate(val_k):
         X_k, X0_k, X1_k = stratum_designs_sup.get(int(k), (X, X0, X1))
-        kap_dg_s = None
-        if st_all.get("kappa_kg") is not None and st_all.get("depth_ratio_kd") is not None:
-            kap_dg_s = np.maximum(1.0 + st_all["depth_ratio_kd"][k][:, None] * (st_all["kappa_kg"][k][None, :] - 1.0), 1.0)
-        am = fit_isocline_atom(
-            C_kdg[k], L_kd[k], kappa_kd[k], rho_kd[k], psi_kg[k],
-            X_k, X0_k, X1_k, block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg, kappa_dg=kap_dg_s,
-            lfc_threshold=float(lfc_threshold),
-            run_shrink=(compute_stratum_shrink or (Kv == 1)),
-            warn_low_df=(Kv == 1),
-            backend=b,
-            return_influence=need_smooth_inf,
-            cluster_id=cl_id,
-            n_clusters=B_cl,
-            cohort_block_mode=block_mode_stratum if Kv >= 2 else None,
-        )
+        if _bin_pava_sup is not None and int(k) in _bin_pava_sup:
+            _Cb_s, _Lb_s, _ob_s = _bin_pava_sup[int(k)]
+            _off_s = _ob_s if off_dg is None else (_ob_s + off_dg)
+            am = fit_isocline_atom(
+                _Cb_s, _Lb_s, np.ones(D, dtype=np.float64), np.where(_Lb_s > 0, 1.0 / np.maximum(_Lb_s, 1.0), 1.0),
+                np.zeros(G, dtype=np.float64),
+                X_k, X0_k, X1_k, block_id=block_id, offset_dg=_off_s, weights_dg=wt_dg,
+                gamma_override=np.zeros(D, dtype=np.float64),
+                lfc_threshold=float(lfc_threshold),
+                run_shrink=(compute_stratum_shrink or (Kv == 1)),
+                warn_low_df=(Kv == 1),
+                backend=b,
+                return_influence=(need_smooth_inf or (Kv >= 2 and q == 1)),
+                cluster_id=cl_id,
+                n_clusters=B_cl,
+                cohort_block_mode=block_mode_stratum if Kv >= 2 else None,
+            )
+        else:
+            kap_dg_s = None
+            if st_all.get("kappa_kg") is not None and st_all.get("depth_ratio_kd") is not None:
+                kap_dg_s = np.maximum(1.0 + st_all["depth_ratio_kd"][k][:, None] * (st_all["kappa_kg"][k][None, :] - 1.0), 1.0)
+            am = fit_isocline_atom(
+                C_kdg[k], L_kd[k], kappa_kd[k], rho_kd[k], psi_kg[k],
+                X_k, X0_k, X1_k, block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg, kappa_dg=kap_dg_s,
+                lfc_threshold=float(lfc_threshold),
+                run_shrink=(compute_stratum_shrink or (Kv == 1)),
+                warn_low_df=(Kv == 1),
+                backend=b,
+                return_influence=(need_smooth_inf or (Kv >= 2 and q == 1)),
+                cluster_id=cl_id,
+                n_clusters=B_cl,
+                cohort_block_mode=block_mode_stratum if Kv >= 2 else None,
+            )
         tested_any |= am["tested"]
         ran_k[i_m] = np.any(am["tested"])
         p_rmg[i_m] = am["pval"]
@@ -1138,6 +1794,8 @@ def de(
             geff_list.append(float(am["geff_ratio"]))
         if Kv == 1:
             am_single = am
+        if Kv >= 2 and q == 1 and ('infl_cl' in am):
+            infl_marg_list.append(am['infl_cl'][0])
         if need_smooth_inf and "infl_cl" in am:
             info_sm |= am["info_cl"]
             tm = am["tested"] & np.isfinite(am["v_prior_c"]) & (am["v_prior_c"] > 1e-20)
@@ -1179,12 +1837,17 @@ def de(
     elif Kv >= 2:
         k4_med = float(np.median(k4_list)) if k4_list else 0.0
         geff_med = float(np.median(geff_list)) if geff_list else 1.0
-        res_glob = fit_joint_stratum_global(
-            val_k, st_all, gamma_k, v_donor_k, tau2_k, X, X0, X1,
-            block_id=block_id, block_mode_stratum=block_mode_stratum,
-            offset_dg=off_dg, weights_dg=wt_dg, lfc_threshold=float(lfc_threshold),
-            run_shrink=True, kappa4_prior=k4_med, geff_prior=geff_med, backend=b,
-        )
+        if _bin_pava_sup is not None:
+            res_glob = _fit_summed_binary_pava_global(
+                _bin_pava_sup, val_k, D, G, X, X0, X1, block_id, off_dg, wt_dg, float(lfc_threshold), b,
+            )
+        else:
+            res_glob = fit_joint_stratum_global(
+                val_k, st_all, gamma_k, v_donor_k, tau2_k, X, X0, X1,
+                block_id=block_id, block_mode_stratum=block_mode_stratum,
+                offset_dg=off_dg, weights_dg=wt_dg, lfc_threshold=float(lfc_threshold),
+                run_shrink=True, kappa4_prior=k4_med, geff_prior=geff_med, backend=b,
+            )
         if res_glob is not None:
             n_donors_used_global = int(res_glob["n_donors_used"])
     if res_glob is None:
@@ -1312,17 +1975,45 @@ def de(
     p_omni = combine_weighted_simes(np.vstack(active_p), weights=None)
     padj = _bh_tested_only(p_omni, tested_any)
 
-    p_disp_exp, q_disp_exp = fit_companion_dispersion_test(st_all, valid_strata, X, X0.shape[1], tested_any, block_id=block_id, X_raw=X_raw_d, L_raw=L_raw_d)
+    if _is_bin_sup:
+        p_disp_exp = np.full(G, np.nan, dtype=np.float64)
+        q_disp_exp = np.full(G, np.nan, dtype=np.float64)
+    else:
+        p_disp_exp, q_disp_exp = fit_companion_dispersion_test(st_all, valid_strata, X, X0.shape[1], tested_any, block_id=block_id, X_raw=X_raw_d, L_raw=L_raw_d)
+    # Exact cell-fraction-weighted marginal log2fc across identifiable strata when Kv >= 2 and q == 1
+    # (matches bulk marginal fold-change on multi-state cohorts without changing any p-value or null!).
+    marg_lfc = res_glob["log2fc"]
+    marg_se = res_glob["se"]
+    marg_lfcs = res_glob["log2fc_shrunk"]
+    marg_lfsr = res_glob["lfsr"]
+    if Kv >= 2 and q == 1:
+        cell_cnt_k = np.bincount(strata[strata >= 0], minlength=K).astype(np.float64)[val_k]
+        if float(cell_cnt_k.sum()) > 0.0:
+            w_cell_k = cell_cnt_k / float(cell_cnt_k.sum())
+            slfc_v = stratum_lfc[val_k]
+            sse_v = stratum_se[val_k]
+            sdf_v = stratum_df[val_k]
+            fin_sl = np.isfinite(slfc_v) & np.isfinite(sse_v) & (sse_v > 0.0)
+            w_den = np.sum(np.where(fin_sl, w_cell_k[:, None], 0.0), axis=0)
+            has_m = w_den > 0.0
+            wn = np.where(fin_sl & has_m[None, :], w_cell_k[:, None] / np.maximum(w_den[None, :], 1e-12), 0.0)
+            marg_lfc = np.where(has_m, np.sum(wn * np.nan_to_num(slfc_v, nan=0.0), axis=0), res_glob["log2fc"])
+            _infl_s = np.stack(infl_marg_list, axis=0) if len(infl_marg_list) == len(val_k) else None
+            marg_se = _donor_clustered_marg_se(wn, sse_v, _infl_s, res_glob["se"], has_m, int(len(np.unique(block_id))) if block_id is not None else int(D), int(X.shape[1]), has_block=(block_id is not None))
+            marg_df = np.where(has_m, np.sum(wn * np.nan_to_num(sdf_v, nan=1.0), axis=0), np.full(G, 10.0))
+            sh_m, _, lf_m = asymmetric_ash_shrink(marg_lfc, marg_se, np.maximum(marg_df, 0.5), symmetric=True)
+            marg_lfcs = np.where(has_m, sh_m, res_glob["log2fc_shrunk"])
+            marg_lfsr = np.where(has_m, lf_m, res_glob["lfsr"])
     table = pd.DataFrame({
         "gene": gene_names,
-        "log2fc": res_glob["log2fc"],
-        "log2fc_shrunk": res_glob["log2fc_shrunk"],
+        "log2fc": marg_lfc,
+        "log2fc_shrunk": marg_lfcs,
         "peak_log2fc": peak_lfc,
-        "se": res_glob["se"],
+        "se": marg_se,
         "stat": res_glob["stat"],
         "pval": p_omni,
         "padj": padj,
-        "lfsr": res_glob["lfsr"],
+        "lfsr": marg_lfsr,
         "pval_global": p_global,
         "pval_smooth": p_smooth,
         "pval_rare": p_rare,

@@ -1544,6 +1544,7 @@ def asymmetric_ash_shrink(
     df_vec: np.ndarray,
     *,
     max_iter: int = 2000,
+    symmetric: bool = False,
 ):
     """Zero-tuning translation-equivariant Asymmetric Unimodal Scale-Mixture NPMLE shrinkage.
 
@@ -1609,7 +1610,9 @@ def asymmetric_ash_shrink(
             break
         m_cur = m_new
 
-    # Stage 2: Translation-equivariant Student-t tail-matched SE on centered d = bv - m_cur
+    # Stage 2: Student-t tail-matched SE (zero-centered d = bv when symmetric=True for strict sign preservation!)
+    if symmetric:
+        m_cur = 0.0
     d = bv - m_cur
     t_abs = np.abs(d) / sv
     log_p_one = stats.t.logsf(t_abs, dv)
@@ -1636,11 +1639,10 @@ def asymmetric_ash_shrink(
     w_grid = np.geomspace(w_min, w_max, n_grid)
     w2 = w_grid ** 2
     K = len(w_grid)
-    M_col = 1 + 2 * K
+    M_col = (1 + K) if symmetric else (1 + 2 * K)
 
     # Preallocate reusable L_mat and W buffers and tile likelihood construction in 4096-row chunks
     L_mat = np.empty((len(bv), M_col), dtype=np.float64)
-    W = np.empty((len(bv), M_col), dtype=np.float64)
     log_sqrt_2pi = 0.5 * float(np.log(2.0 * np.pi))
     log_2 = float(np.log(2.0))
     L_mat[:, 0] = -0.5 * (d * d / s2) - log_sqrt_2pi - np.log(se_eff)
@@ -1652,36 +1654,44 @@ def asymmetric_ash_shrink(
         s2s = s2[s0:s1, None]
         vt = s2s + w2[None, :]
         sdt = np.sqrt(vt)
-        bll = -0.5 * (ds * ds / vt) + log_2 - log_sqrt_2pi - np.log(sdt)
-        arg = ds * (w_grid[None, :] / (ss * sdt))
-        L_mat[s0:s1, 1 : 1 + K] = bll + special.log_ndtr(arg)
-        L_mat[s0:s1, 1 + K :] = bll + special.log_ndtr(-arg)
+        if symmetric:
+            L_mat[s0:s1, 1:] = -0.5 * (ds * ds / vt) - log_sqrt_2pi - np.log(sdt)
+        else:
+            bll = -0.5 * (ds * ds / vt) + log_2 - log_sqrt_2pi - np.log(sdt)
+            arg = ds * (w_grid[None, :] / (ss * sdt))
+            L_mat[s0:s1, 1 : 1 + K] = bll + special.log_ndtr(arg)
+            L_mat[s0:s1, 1 + K :] = bll + special.log_ndtr(-arg)
     rmax = np.max(L_mat, axis=1, keepdims=True)
     np.subtract(L_mat, rmax, out=L_mat)
     np.exp(L_mat, out=L_mat)
 
-    def _em_step(pi_in: np.ndarray) -> np.ndarray:
-        np.multiply(L_mat, pi_in[None, :], out=W)
-        np.divide(W, np.maximum(W.sum(axis=1, keepdims=True), 1e-300), out=W)
-        p_n = W.sum(axis=0)
+    # BLAS dgemv EM step: zero (G, M_col) temporary W passes during optimization + free exact KKT global optimality gap!
+    # Because f(pi) = sum log(L pi) + 10 log(pi_0) is strictly concave on the simplex,
+    # gap(pi) = max_k [grad_k(pi)] - (n_v + 10) >= f(pi*) - f(pi) >= 0 certifies exact global optimality!
+    inv_nv10 = 1.0 / (n_v + 10.0)
+    L_mat_T = np.ascontiguousarray(L_mat.T)  # (M_col, G) for cache-friendly BLAS dgemv
+
+    def _em_step_with_ll_and_gap(pi_in: np.ndarray):
+        den = np.maximum(L_mat @ pi_in, 1e-300)
+        ll = float(np.sum(np.log(den))) + 10.0 * float(np.log(max(float(pi_in[0]), 1e-300)))
+        grad = L_mat_T @ (1.0 / den)
+        grad_pen0 = grad[0] + (10.0 / max(float(pi_in[0]), 1e-300))
+        gap = max(float(np.max(grad[1:])) if M_col > 1 else 0.0, float(grad_pen0)) - (n_v + 10.0)
+        p_n = pi_in * grad
         p_n[0] += 10.0
-        p_n /= (n_v + 10.0)
-        return p_n
+        p_n *= inv_nv10
+        return p_n, ll, gap
 
-    def _obj(pi_in: np.ndarray) -> float:
-        # Exact penalized log-likelihood (L_mat rows already scaled by exp(-rmax))
-        return float(np.sum(np.log(np.maximum(L_mat @ pi_in, 1e-300)))) + 10.0 * float(np.log(max(float(pi_in[0]), 1e-300)))
-
-    # Converged projected Varadhan-Roland SQUAREM on the simplex with monotone safeguard
-    pi = np.full(M_col, 0.5 / (2 * K), dtype=np.float64)
+    # Converged projected Varadhan-Roland SQUAREM on the simplex with exact monotone & KKT-gap certificates
+    pi = np.full(M_col, 0.5 / max(M_col - 1, 1), dtype=np.float64)
     pi[0] = 0.5
     for _ in range(int(max(max_iter, 1))):
-        p1 = _em_step(pi)
-        if np.max(np.abs(p1 - pi)) < 1e-8:
+        p1, ll0, gap0 = _em_step_with_ll_and_gap(pi)
+        if gap0 <= 1e-5 or np.max(np.abs(p1 - pi)) < 1e-8:
             pi = p1
             break
-        p2 = _em_step(p1)
-        if np.max(np.abs(p2 - p1)) < 1e-8:
+        p2, ll1, gap1 = _em_step_with_ll_and_gap(p1)
+        if gap1 <= 1e-5 or np.max(np.abs(p2 - p1)) < 1e-8:
             pi = p2
             break
         r_v = p1 - pi
@@ -1695,40 +1705,68 @@ def asymmetric_ash_shrink(
         s_pa = float(p_acc.sum())
         if s_pa > 0.0:
             p_acc /= s_pa
-            p_try = _em_step(p_acc)
-            if _obj(p_try) >= _obj(p2) - 1e-9:
-                pi = p_try
-                continue
+            p_try, ll_acc, gap_acc = _em_step_with_ll_and_gap(p_acc)
+            # Monotone safeguard: accept accelerated step if exact penalized LL does not decrease vs p1
+            # (check exact LL at p2 only when needed: ll(p2) >= ll1 always, so verify against ll2 lazily!)
+            if ll_acc >= ll1 - 1e-9:
+                den2 = np.maximum(L_mat @ p2, 1e-300)
+                ll2 = float(np.sum(np.log(den2))) + 10.0 * float(np.log(max(float(p2[0]), 1e-300)))
+                den_t = np.maximum(L_mat @ p_try, 1e-300)
+                ll_t = float(np.sum(np.log(den_t))) + 10.0 * float(np.log(max(float(p_try[0]), 1e-300)))
+                if ll_t >= ll2 - 1e-9:
+                    pi = p_try
+                    if gap_acc <= 1e-5:
+                        break
+                    continue
         pi = p2
 
+    W = np.empty((len(bv), M_col), dtype=np.float64)
     np.multiply(L_mat, pi[None, :], out=W)
     np.divide(W, np.maximum(W.sum(axis=1, keepdims=True), 1e-300), out=W)
 
     post_mean = np.empty(len(bv), dtype=np.float64)
     post_sd = np.empty(len(bv), dtype=np.float64)
     lfsr_v = np.empty(len(bv), dtype=np.float64)
-    for s0 in range(0, len(bv), chunk_rows):
-        s1 = min(len(bv), s0 + chunk_rows)
-        ds = d[s0:s1, None]
-        ss = se_eff[s0:s1, None]
-        s2s = s2[s0:s1, None]
-        vt = s2s + w2[None, :]
-        sdt = np.sqrt(vt)
-        mu_k = ds * (w2[None, :] / vt)
-        tau_k = ss * w_grid[None, :] / sdt
-        alpha_pos = mu_k / np.maximum(tau_k, 1e-12)
-        im_pos = _inv_mills(alpha_pos)
-        im_neg = _inv_mills(-alpha_pos)
-        m_pos = np.maximum(0.0, mu_k + tau_k * im_pos)
-        m_neg = -np.maximum(0.0, -mu_k + tau_k * im_neg)
-        e2_pos = mu_k ** 2 + tau_k ** 2 + mu_k * tau_k * im_pos
-        e2_neg = mu_k ** 2 + tau_k ** 2 - mu_k * tau_k * im_neg
-        w0s, wps, wns = W[s0:s1, 0], W[s0:s1, 1 : 1 + K], W[s0:s1, 1 + K :]
-        pm_s = np.sum(wps * m_pos, axis=1) + np.sum(wns * m_neg, axis=1)
-        e2_s = np.sum(wps * e2_pos, axis=1) + np.sum(wns * e2_neg, axis=1)
-        post_mean[s0:s1] = pm_s
-        post_sd[s0:s1] = np.sqrt(np.maximum(e2_s - pm_s ** 2, 1e-12))
-        lfsr_v[s0:s1] = np.clip(np.minimum(w0s + wns.sum(axis=1), w0s + wps.sum(axis=1)), 0.0, 1.0)
+    if symmetric:
+        for s0 in range(0, len(bv), chunk_rows):
+            s1 = min(len(bv), s0 + chunk_rows)
+            ds = d[s0:s1, None]
+            s2s = s2[s0:s1, None]
+            vt = s2s + w2[None, :]
+            mu_k = ds * (w2[None, :] / vt)
+            var_k = (s2s * w2[None, :]) / vt
+            sd_k = np.sqrt(np.maximum(var_k, 1e-30))
+            W_sl = W[s0:s1, 1:]
+            pm_c = np.sum(W_sl * mu_k, axis=1)
+            em2_c = np.sum(W_sl * (var_k + mu_k * mu_k), axis=1)
+            post_mean[s0:s1] = pm_c
+            post_sd[s0:s1] = np.sqrt(np.maximum(em2_c - pm_c * pm_c, 1e-12))
+            p_pos = np.sum(W_sl * special.ndtr(mu_k / sd_k), axis=1)
+            p_neg = np.sum(W_sl * special.ndtr(-mu_k / sd_k), axis=1)
+            lfsr_v[s0:s1] = np.clip(1.0 - np.maximum(p_pos, p_neg), 0.0, 1.0)
+    else:
+        for s0 in range(0, len(bv), chunk_rows):
+            s1 = min(len(bv), s0 + chunk_rows)
+            ds = d[s0:s1, None]
+            ss = se_eff[s0:s1, None]
+            s2s = s2[s0:s1, None]
+            vt = s2s + w2[None, :]
+            sdt = np.sqrt(vt)
+            mu_k = ds * (w2[None, :] / vt)
+            tau_k = ss * w_grid[None, :] / sdt
+            alpha_pos = mu_k / np.maximum(tau_k, 1e-12)
+            im_pos = _inv_mills(alpha_pos)
+            im_neg = _inv_mills(-alpha_pos)
+            m_pos = np.maximum(0.0, mu_k + tau_k * im_pos)
+            m_neg = -np.maximum(0.0, -mu_k + tau_k * im_neg)
+            e2_pos = mu_k ** 2 + tau_k ** 2 + mu_k * tau_k * im_pos
+            e2_neg = mu_k ** 2 + tau_k ** 2 - mu_k * tau_k * im_neg
+            w0s, wps, wns = W[s0:s1, 0], W[s0:s1, 1 : 1 + K], W[s0:s1, 1 + K :]
+            pm_s = np.sum(wps * m_pos, axis=1) + np.sum(wns * m_neg, axis=1)
+            e2_s = np.sum(wps * e2_pos, axis=1) + np.sum(wns * e2_neg, axis=1)
+            post_mean[s0:s1] = pm_s
+            post_sd[s0:s1] = np.sqrt(np.maximum(e2_s - pm_s ** 2, 1e-12))
+            lfsr_v[s0:s1] = np.clip(np.minimum(w0s + wns.sum(axis=1), w0s + wps.sum(axis=1)), 0.0, 1.0)
 
     out_mean = np.zeros(G, dtype=np.float64)
     out_sd = se.copy()
@@ -1770,70 +1808,191 @@ def _half_sample_mode_1d(x: np.ndarray) -> float:
     return 0.5 * (h_pos - h_neg)
 
 
-def _contrast_mode_refinement(beta_c: np.ndarray, se_c: np.ndarray, geff_ratio: float, mu_eff: np.ndarray | None = None):
-    """Stage B Compositional Alignment: Contrast-Space Asymmetric Spike-and-Slab Zero-Mode Estimator (unified 8-slab grid)."""
+def _run_sym_cmr_em(bv: np.ndarray, sv: np.ndarray, wv: np.ndarray, w_sum: float, delta_init: float, n_iter: int = 80):
+    slabs = np.array([4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0], dtype=np.float64)
+    K = len(slabs)
+    pi0 = 0.65
+    pi_sym = np.full(K, 0.35 / (2.0 * K), dtype=np.float64)
+    inv_s2 = 1.0 / (sv ** 2)
+    delta = float(delta_init)
+    w_g = np.zeros_like(bv)
+    curv = 0.0
+    vt = 1.0 + slabs[None, :]
+    inv_r2pi = 1.0 / np.sqrt(2.0 * np.pi)
+    base_scale = 2.0 * inv_r2pi / np.sqrt(vt)
+    for _ in range(n_iter):
+        z = (bv + delta) / sv
+        z2 = z * z
+        f0 = np.exp(-0.5 * np.minimum(z2, 700.0)) * inv_r2pi
+        base = base_scale * np.exp(-0.5 * np.minimum(z2[:, None] / vt, 700.0))
+        num0 = pi0 * f0
+        bp = base * pi_sym[None, :]
+        den = np.maximum(num0 + np.sum(bp, axis=1), 1e-300)
+        r0 = num0 / den
+        pi0_prev = pi0
+        pi_sym_prev = pi_sym
+        pi0 = float(np.clip(float(np.sum(wv * r0)) / w_sum, 0.05, 0.999))
+        # Exact symmetric slab sum: (npv + nnv) / den == bp / den (avoids computing both halves separately!)
+        pi_sym = np.maximum(0.5 * np.sum(wv[:, None] * (bp / den[:, None]), axis=0) / w_sum, 1e-5)
+        tot = pi0 + 2.0 * float(np.sum(pi_sym))
+        pi0 /= tot
+        pi_sym /= tot
+        w_g = wv * r0 * inv_s2
+        curv = float(np.sum(w_g))
+        if curv <= 1e-12:
+            return 0.0, 0.0, w_g, pi0, -1e300
+        step = float(np.clip(-np.sum(w_g * (bv + delta)) / curv, -1.0, 1.0))
+        delta += step
+        if abs(step) < 1e-8 and abs(pi0 - pi0_prev) < 1e-6 and float(np.max(np.abs(pi_sym - pi_sym_prev))) < 1e-6:
+            break
+    z = (bv + delta) / sv
+    z2 = z * z
+    f0 = np.exp(-0.5 * np.minimum(z2, 700.0)) * inv_r2pi
+    base = base_scale * np.exp(-0.5 * np.minimum(z2[:, None] / vt, 700.0))
+    den = np.maximum(pi0 * f0 + np.sum(base * pi_sym[None, :], axis=1), 1e-300)
+    ll = float(np.sum(wv * (np.log(den) - np.log(sv))))
+    return delta, curv, w_g, pi0, ll
+
+
+def _contrast_mode_refinement(
+    beta_c: np.ndarray,
+    se_c: np.ndarray,
+    geff_ratio: float,
+    mu_eff: np.ndarray | None = None,
+    stage_b_ctx: dict | None = None,
+) -> tuple[float, float]:
+    G = len(beta_c)
     valid = np.isfinite(beta_c) & np.isfinite(se_c) & (se_c > 1e-12)
     if int(np.sum(valid)) < 30:
         return 0.0, 0.0
     bv = beta_c[valid]
     sv = se_c[valid]
-    wv = (
-        (np.maximum(mu_eff[valid], 0.0) ** 2) / (np.maximum(mu_eff[valid], 0.0) ** 2 + 25.0)
-        if mu_eff is not None
-        else np.ones(len(bv), dtype=np.float64)
-    )
+    if mu_eff is not None:
+        mv = np.maximum(mu_eff[valid], 0.0)
+        wv = (mv * mv) / (mv * mv + 25.0)
+    else:
+        wv = np.ones(len(bv), dtype=np.float64)
     w_sum = float(np.sum(wv))
     if w_sum <= 1e-12:
         return 0.0, 0.0
-    se_cut = float(np.quantile(sv, 0.75))
-    core_init = sv <= se_cut
-    delta = -_half_sample_mode_1d(bv[core_init]) if int(np.sum(core_init)) >= 20 else -_half_sample_mode_1d(bv)
 
-    slab_vars = np.array([1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0], dtype=np.float64)
-    K = len(slab_vars)
-    pi0 = 0.65
-    pi_pos = np.full(K, 0.35 / (2 * K))
-    pi_neg = np.full(K, 0.35 / (2 * K))
-    inv_s2 = 1.0 / (sv ** 2)
-    curv = 0.0
+    se_cut = float(np.percentile(sv, 60))
+    b_hi = bv[sv <= se_cut]
+    d_hsm = float(-_half_sample_mode_1d(b_hi if len(b_hi) >= 30 else bv))
+    r0 = _run_sym_cmr_em(bv, sv, wv, w_sum, 0.0, n_iter=150)
+    r1 = _run_sym_cmr_em(bv, sv, wv, w_sum, d_hsm, n_iter=150)
+    delta, curv, w_g, pi0, _ = r1 if r1[4] > r0[4] else r0
+    if curv <= 1e-12:
+        return 0.0, 0.0
+    sh_w = (w_sum / (w_sum + 1.0)) if mu_eff is not None else 1.0
+    delta *= sh_w
+    curv /= max(sh_w * sh_w, 1e-12)
 
-    for _ in range(40):
-        z = (bv + delta) / sv
-        z2 = z * z
-        f0 = np.exp(-0.5 * np.minimum(z2, 700.0)) / np.sqrt(2.0 * np.pi)
-        vt = 1.0 + slab_vars[None, :]
-        sdt = np.sqrt(vt)
-        sphi = np.sqrt(slab_vars[None, :] / vt)
-        base = 2.0 * np.exp(-0.5 * np.minimum(z2[:, None] / vt, 700.0)) / (np.sqrt(2.0 * np.pi) * sdt)
-        num0 = pi0 * f0
-        npv = base * special.ndtr(z[:, None] * sphi) * pi_pos[None, :]
-        nnv = base * special.ndtr(-z[:, None] * sphi) * pi_neg[None, :]
-        denom = np.maximum(num0 + npv.sum(axis=1) + nnv.sum(axis=1), 1e-300)
-        r0 = num0 / denom
+    if stage_b_ctx is None:
+        return float(delta), float(1.0 / max(curv * max(geff_ratio, 1e-4), 1e-12))
 
-        pi0 = float(np.clip(float(np.sum(wv * r0)) / w_sum, 0.05, 0.999))
-        pi_pos = np.maximum(np.sum(wv[:, None] * (npv / denom[:, None]), axis=0) / w_sum, 1e-5)
-        pi_neg = np.maximum(np.sum(wv[:, None] * (nnv / denom[:, None]), axis=0) / w_sum, 1e-5)
-        tot_p = pi0 + pi_pos.sum() + pi_neg.sum()
-        pi0 /= tot_p; pi_pos /= tot_p; pi_neg /= tot_p
+    res_dg = stage_b_ctx["res_work"]
+    W_dg = stage_b_ctx["w_full"]
+    X_d = stage_b_ctx["X_des"]
+    bid_fixed = stage_b_ctx.get("bid_fixed")
+    bid_random = stage_b_ctx.get("bid_random")
+    gam_a = stage_b_ctx.get("gamma_a")
+    xj_span = float(stage_b_ctx.get("xj_span", 1.0))
+    Da_c, G_ctx = res_dg.shape
+    p_c = X_d.shape[1]
+    if G_ctx != G or Da_c < 3:
+        return float(delta), float(1.0 / max(curv * max(geff_ratio, 1e-4), 1e-12))
 
-        w_g = wv * r0 * inv_s2
-        curv = float(np.sum(w_g))
-        if curv <= 1e-12:
-            return 0.0, 0.0
-        step = float(np.clip(-np.sum(w_g * (bv + delta)) / curv, -1.0, 1.0))
-        delta += step
-        if abs(step) < 1e-10:
-            break
+    w_bar = np.maximum(np.median(W_dg, axis=1), 1e-12)
+    sw = np.sqrt(w_bar)
+    Yw = res_dg * np.sqrt(np.maximum(W_dg, 0.0))
+    Xw = X_d * sw[:, None]
+    if bid_fixed is not None:
+        _, bid_u = np.unique(bid_fixed, return_inverse=True)
+        B_f = int(np.max(bid_u)) + 1
+        Bm_w = np.zeros((Da_c, B_f), dtype=np.float64)
+        Bm_w[np.arange(Da_c), bid_u] = sw
+        Xw_full = np.column_stack([Bm_w, Xw])
+    else:
+        Xw_full = Xw
+    cn_x = np.linalg.norm(Xw_full, axis=0)
+    kp_x = cn_x > 1e-15
+    if np.any(kp_x):
+        ux, sx, _ = np.linalg.svd(Xw_full[:, kp_x] / cn_x[kp_x][None, :], full_matrices=False)
+        Qw = ux[:, sx > 1e-10 * max(Da_c, int(kp_x.sum())) * float(sx[0])]
+    else:
+        Qw = np.zeros((Da_c, 0), dtype=np.float64)
+    R_m = Yw - (Qw @ (Qw.T @ Yw) if Qw.shape[1] > 0 else 0.0)
+    nu = max(Da_c - Qw.shape[1], 1)
 
-    if mu_eff is not None:
-        sh_w = w_sum / (w_sum + 1.0)
-        delta = delta * sh_w
-        curv = curv / max(sh_w * sh_w, 1e-12)
-    var_delta = 1.0 / max(curv * max(geff_ratio, 1e-4), 1e-12)
-    return float(delta), float(var_delta)
+    if bid_random is not None:
+        _, ib_vr = np.unique(bid_random, return_inverse=True)
+        B_vr = int(np.max(ib_vr)) + 1
+        R_use = np.zeros((B_vr, G), dtype=np.float64)
+        np.add.at(R_use, ib_vr, R_m)
+        nu = max(B_vr - 2, 1)
+    else:
+        R_use = R_m
+    cn_r = np.linalg.norm(R_use, axis=0)
+    val_r = cn_r > 1e-10
+    a_full = np.zeros(G, dtype=np.float64)
+    a_full[valid] = w_g
+    a_full = np.where(val_r, a_full, 0.0)
+    a2 = float(np.sum(a_full * a_full))
+    if a2 > 1e-30:
+        ea = R_use[:, val_r] @ (a_full[val_r] / cn_r[val_r])
+        raw_vif = float(np.sum(ea * ea)) / a2
+    else:
+        raw_vif = 1.0
+    exc = max(raw_vif - 1.0, 0.0)
+    sh_v = max(0.0, 1.0 - (2.0 / float(nu)) / max(exc * exc, 1e-12))
+    vif_df = (1.0 + exc * sh_v) * (float(nu) / float(max(nu - 2, 1)))
+    var_vif = vif_df / max(curv, 1e-12)
 
+    # Exact O(D * G) 1-step Newton leave-one-donor/block-out Tukey jackknife variance (single BLAS matvec -> < 1 ms at D=200, G=20k!)
+    var_jack = 0.0
+    nuis = [X_d[:, :-1]] if p_c > 1 else []
+    if bid_fixed is not None:
+        _, ib = np.unique(bid_fixed, return_inverse=True)
+        B_f_j = int(np.max(ib)) + 1
+        Bm = np.zeros((Da_c, B_f_j), dtype=np.float64)
+        Bm[np.arange(Da_c), ib] = 1.0
+        nuis.insert(0, Bm)
+    if nuis:
+        Mn = np.column_stack(nuis)
+        cn_m = np.linalg.norm(Mn, axis=0)
+        kp_m = cn_m > 1e-15
+        if np.any(kp_m):
+            u0, s0, _ = np.linalg.svd(Mn[:, kp_m] / cn_m[kp_m][None, :], full_matrices=False)
+            Q0 = u0[:, s0 > 1e-10 * max(Da_c, int(kp_m.sum())) * float(s0[0])]
+        else:
+            Q0 = np.zeros((Da_c, 0), dtype=np.float64)
+    else:
+        Q0 = np.zeros((Da_c, 0), dtype=np.float64)
+    xc = X_d[:, -1]
+    xc_p = xc - (Q0 @ (Q0.T @ xc) if Q0.shape[1] > 0 else 0.0)
+    xc2 = float(np.sum(xc_p * xc_p))
+    if xc2 > 1e-24 and Da_c >= 4:
+        qc = xc_p / np.sqrt(xc2)
+        Qf = np.column_stack([Q0, qc]) if Q0.shape[1] > 0 else qc[:, None]
+        hd = np.clip(np.sum(Qf * Qf, axis=1), 0.0, 0.90)
+        u_d = (xc_p / xc2) * xj_span
+        inv_1mh = 1.0 / np.maximum(1.0 - hd, 0.10)
+        e_gam = (gam_a - Qf @ (Qf.T @ gam_a)) if (gam_a is not None and len(gam_a) == Da_c) else np.zeros(Da_c)
+        w_norm = w_g / max(float(np.sum(w_g)), 1e-30)
+        rv_c = np.clip(res_dg[:, valid], -5.0, 5.0)
+        r_bar_d = rv_c @ w_norm
+        psi_d = sh_w * (u_d * inv_1mh) * (r_bar_d + e_gam)
+        if bid_random is not None:
+            _, ib_r = np.unique(bid_random, return_inverse=True)
+            B_r = int(np.max(ib_r)) + 1
+            if B_r >= 3:
+                psi_r = np.bincount(ib_r, weights=psi_d, minlength=B_r)
+                var_jack = float((float(B_r) / float(B_r - 1)) * np.sum((psi_r - float(np.mean(psi_r))) ** 2))
+        else:
+            var_jack = float(((Da_c - 1.0) / float(Da_c)) * np.sum((psi_d - float(np.mean(psi_d))) ** 2))
 
+    return float(delta), float(max(var_vif, var_jack))
 def _contrast_mode_refinement_mv(
     beta_c: np.ndarray,
     Sigma_c: np.ndarray,
@@ -2182,7 +2341,24 @@ def _solve_random_intercept_gls(
     conv_out = np.empty(Ge, dtype=bool)
     nu_ind = max(float(Da - p), 1.0)
 
+    # Precompute global cross-gene log-scale variance median ONCE across all G genes (zero chunk-order dependence!)
+    m0_c_all = float((Da - np.sum(m_b ** 2) / Da) / max(B - 1, 1))
     blk = 1024
+    var_tot_all = np.empty(Ge, dtype=np.float64)
+    for _sg in range(0, Ge, blk):
+        _eg = min(_sg + blk, Ge)
+        _Cc = C[:, _sg:_eg]
+        _oc = 0.0 if offset_dg is None else offset_dg[:, _sg:_eg]
+        _b0 = R_mat @ beta_init[:, _sg:_eg]
+        _e0 = np.clip(log_L + _oc + Xs @ _b0, -25.0, 25.0)
+        _rl = np.log((_Cc + 0.5) / np.maximum(np.exp(_e0) + 0.5, 1e-12))
+        _rb = B_mean @ _rl
+        _msb = np.sum(m_b[:, None] * ((_rb - np.mean(_rl, axis=0, keepdims=True)) ** 2), axis=0) / max(B - 1, 1)
+        _msw = np.sum((_rl - _rb[inv_b]) ** 2, axis=0) / max(Da - B, 1)
+        var_tot_all[_sg:_eg] = np.maximum((_msb - _msw) / max(m0_c_all, 1e-6), 0.0) + _msw
+    var_tot_med_global = max(float(np.median(var_tot_all)), 1e-8)
+    df_s2_out = np.full(Ge, nu_ind, dtype=np.float64)
+
     for s in range(0, Ge, blk):
         e = min(Ge, s + blk)
         gc = e - s
@@ -2191,23 +2367,39 @@ def _solve_random_intercept_gls(
         off_c = 0.0 if offset_dg is None else offset_dg[:, s:e]
         ow_c = 1.0 if weights_dg is None else np.maximum(weights_dg[:, s:e], 0.0)
         rc = np.clip(rho_g[s:e], 0.0, 1.0 - 1e-10)
-        sc = 1.0 / np.sqrt(1.0 - rc)  # (gc,)
-        th = 1.0 - np.sqrt((1.0 - rc[None, :]) / (1.0 + (m_b[:, None] - 1.0) * rc[None, :]))  # (B, gc)
-        th_d = th[inv_b]  # (Da, gc)
-
         beta = R_mat @ beta_init[:, s:e]
+        u_b = np.zeros((B, gc), dtype=np.float64)
+        # Exact C^infty analytic decomposition of gene dispersion into within-block phi_w and
+        # random-intercept variance sig2_b_g (zero 1e-8 threshold, zero branch, exact at rc = 0):
+        sig2_b_g = var_tot_med_global * rc  # (gc,), C^infty >= 0 (identical on both sides of rc=0!)
+        phic_w = np.minimum(phic, var_tot_med_global) * (1.0 - rc[None, :])  # (Da, gc), C^infty identical on both sides of rc=0!
+
         conv = np.zeros(gc, dtype=bool)
         for _ in range(max_iter):
-            eta = np.clip(log_L + off_c + Xs @ beta, -25.0, 25.0)
-            mu = np.exp(eta)
-            denom = np.maximum(k[:, None] + phic * mu, 1e-12)
-            w = ow_c * (mu / denom)
-            sw = np.sqrt(np.maximum(w, 0.0))
-
-            # Whiten X_w (Da, gc, p) via Fuller-Battese mean subtraction
-            Xw = Xs[:, None, :] * sw[:, :, None]  # (Da, gc, p)
-            Xw_bm = np.einsum("bd,dgi->bgi", B_mean, Xw, optimize=True)
-            X_wh = sc[None, :, None] * (Xw - th_d[:, :, None] * Xw_bm[inv_b])
+            # 1. Exact C^infty conditional BLUP Newton step (multiplied through by sig2_b_g -> zero 1/sig2_b_g singularity!)
+            eta_fix = np.clip(log_L + off_c + Xs @ beta, -25.0, 25.0)
+            for _ui in range(2):
+                eta_u = np.clip(eta_fix + u_b[inv_b], -25.0, 25.0)
+                mu_u = np.exp(eta_u)
+                den_u = np.maximum(k[:, None] + phic_w * mu_u, 1e-12)
+                w_u = ow_c * (mu_u / den_u)
+                g_u = sig2_b_g[None, :] * (B_ind @ (ow_c * (Cc - mu_u) / den_u)) - u_b
+                H_u = sig2_b_g[None, :] * (B_ind @ w_u) + 1.0
+                du = np.clip(g_u / np.maximum(H_u, 1e-12), -2.0, 2.0)
+                u_b = np.clip(u_b + du, -8.0, 8.0)
+            eta_u = np.clip(eta_fix + u_b[inv_b], -25.0, 25.0)
+            mu_u = np.exp(eta_u)
+            den_u = np.maximum(k[:, None] + phic_w * mu_u, 1e-12)
+            w_u = ow_c * (mu_u / den_u)
+            W_b = B_ind @ w_u  # (B, gc)
+            sw_u = np.sqrt(np.maximum(w_u, 0.0))
+            # Exact C^infty Woodbury whitening weight: 1 - 1 / sqrt(1 + sig2_b * W_b) == 0 at rc == 0
+            th_b = 1.0 - 1.0 / np.sqrt(1.0 + sig2_b_g[None, :] * W_b)
+            # Weighted block mean of any array A: (B_ind @ (w_u * A)) / max(W_b, 1e-30)
+            inv_Wb = np.where(W_b > 1e-30, 1.0 / np.maximum(W_b, 1e-30), 0.0)
+            Xw_raw = Xs[:, None, :] * w_u[:, :, None]
+            X_wbm = np.einsum("bd,dgi->bgi", B_ind, Xw_raw, optimize=True) * inv_Wb[:, :, None]  # (B, gc, p)
+            X_wh = sw_u[:, :, None] * (Xs[:, None, :] - th_b[inv_b, :, None] * X_wbm[inv_b])
 
             F_gls = np.einsum("dgi,dgj->gij", X_wh, X_wh, optimize=True)
             tr_f = np.maximum(1e-12 * np.trace(F_gls, axis1=1, axis2=2) / p, 1e-15)
@@ -2215,13 +2407,14 @@ def _solve_random_intercept_gls(
             Finv = np.linalg.inv(F_gls)
             h_gls = np.clip(np.einsum("dgi,gij,dgj->dg", X_wh, Finv, X_wh, optimize=True), 0.0, 0.999)
 
-            # Firth-adjusted standardized working score -> whiten via R(rho_g)^{-1/2}
-            sc_d = ow_c * ((Cc - mu) / denom) + 0.5 * h_gls * (k[:, None] / denom)
-            z_w = np.where(sw > 1e-15, sc_d / np.maximum(sw, 1e-15), 0.0)
-            z_bm = B_mean @ z_w
-            z_wh = sc[None, :] * (z_w - th_d * z_bm[inv_b])
+            # Exact PQL working residual r_pql = u_b[inv_b] + (Cc - mu_u)/mu_u + Firth 0.5*h*(k/(mu_u*den_u))/w_u!
+            # Notice: r_pql = u_b + (Cc - mu_u)/mu_u has ZERO e^{u_b} exponential skewness!
+            firth_pql = np.where(ow_c > 0.0, 0.5 * h_gls * (k[:, None] / np.maximum(ow_c * mu_u, 1e-12)), 0.0)
+            r_pql = u_b[inv_b] + (Cc - mu_u) / np.maximum(mu_u, 1e-12) + firth_pql
+            r_wbm = (B_ind @ (w_u * r_pql)) * inv_Wb
+            r_wh = sw_u * (r_pql - th_b[inv_b] * r_wbm[inv_b])
 
-            grad = np.einsum("dgi,dg->ig", X_wh, z_wh, optimize=True)
+            grad = np.einsum("dgi,dg->ig", X_wh, r_wh, optimize=True)
             step = np.einsum("gij,jg->ig", Finv, grad, optimize=True)
             ms = np.max(np.abs(step), axis=0, keepdims=True)
             damp = np.where(ms > 2.0, 2.0 / np.maximum(ms, 1e-12), 1.0)
@@ -2231,55 +2424,169 @@ def _solve_random_intercept_gls(
             if bool(np.all(conv)):
                 break
 
-        # Final quantities at converged beta
-        eta = np.clip(log_L + off_c + Xs @ beta, -25.0, 25.0)
-        mu = np.exp(eta)
-        denom = np.maximum(k[:, None] + phic * mu, 1e-12)
-        w = ow_c * (mu / denom)
-        sw = np.sqrt(np.maximum(w, 0.0))
-        Xw = Xs[:, None, :] * sw[:, :, None]
-        Xw_bm = np.einsum("bd,dgi->bgi", B_mean, Xw, optimize=True)
-        X_wh = sc[None, :, None] * (Xw - th_d[:, :, None] * Xw_bm[inv_b])
+        # Final quantities at converged PQL (beta, u_b)
+        eta_fix = np.clip(log_L + off_c + Xs @ beta, -25.0, 25.0)
+        mu = np.exp(eta_fix)
+        for _ui in range(2):
+            eta_u = np.clip(eta_fix + u_b[inv_b], -25.0, 25.0)
+            mu_u = np.exp(eta_u)
+            den_u = np.maximum(k[:, None] + phic_w * mu_u, 1e-12)
+            w_u = ow_c * (mu_u / den_u)
+            g_u = sig2_b_g[None, :] * (B_ind @ (ow_c * (Cc - mu_u) / den_u)) - u_b
+            H_u = sig2_b_g[None, :] * (B_ind @ w_u) + 1.0
+            u_b = np.clip(u_b + np.clip(g_u / np.maximum(H_u, 1e-12), -2.0, 2.0), -8.0, 8.0)
+        eta_u = np.clip(eta_fix + u_b[inv_b], -25.0, 25.0)
+        mu_u = np.exp(eta_u)
+        den_u = np.maximum(k[:, None] + phic_w * mu_u, 1e-12)
+        w = ow_c * (mu_u / den_u)
+        W_b = B_ind @ w
+        sw_u = np.sqrt(np.maximum(w, 0.0))
+        th_b = 1.0 - 1.0 / np.sqrt(1.0 + sig2_b_g[None, :] * W_b)
+        inv_Wb = np.where(W_b > 1e-30, 1.0 / np.maximum(W_b, 1e-30), 0.0)
+        X_wbm = np.einsum("bd,dgi->bgi", B_ind, Xs[:, None, :] * w[:, :, None], optimize=True) * inv_Wb[:, :, None]
+        X_wh = sw_u[:, :, None] * (Xs[:, None, :] - th_b[inv_b, :, None] * X_wbm[inv_b])
         F_gls = np.einsum("dgi,dgj->gij", X_wh, X_wh, optimize=True)
         tr_f = np.maximum(1e-12 * np.trace(F_gls, axis1=1, axis2=2) / p, 1e-15)
         F_gls[:, np.arange(p), np.arange(p)] += tr_f[:, None]
         Finv = np.linalg.inv(F_gls)
         h_gls = np.clip(np.einsum("dgi,gij,dgj->dg", X_wh, Finv, X_wh, optimize=True), 0.0, 0.999)
 
-        # Whitened Pearson residual sum of squares (E[r_wh^2] = s2 * (Da - p))
-        r_std = np.sqrt(ow_c) * (Cc - mu) / np.sqrt(np.maximum(mu * denom, 1e-12))
-        r_bm = B_mean @ r_std
-        r_wh = sc[None, :] * (r_std - th_d * r_bm[inv_b])
+        # Exact NB/Poisson deviance helper (matches block=None at rc=0, C^infty everywhere!)
+        def _nb_dev_elem(mu_m):
+            _mu = np.maximum(mu_m, 1e-12)
+            _kv = np.maximum(k[:, None], 1e-12)
+            _t1 = np.where(Cc > 0.0, Cc * np.log(np.maximum(Cc, 1e-30) / _mu), 0.0)
+            _poiss = 2.0 * (_t1 - (Cc - _mu)) / _kv
+            _big = phic_w > 1e-8
+            _ps = np.where(_big, phic_w, 1.0)
+            _nb = 2.0 * (_t1 - (Cc + _kv / _ps) * np.log((_kv + _ps * Cc) / (_kv + _ps * _mu))) / _kv
+            return np.maximum(np.where(_big, _nb, _poiss), 0.0)
+
+        # Whitened PQL working residual with exact C^infty sum-before-divide expected-deviance denominator:
+        # Blends smoothly from e_d at rc=0 (th_b=0) to 1.0 at high ICC (th_b->1), preventing low-count EB prior collapse.
+        _dnb_f = _nb_dev_elem(mu_u)
+        _ed_f, _ = expected_deviance_moments(np.maximum(mu_u, 1e-12), k, phic_w, backend="cpp")
+        _ed_re = np.maximum(1.0 - ((1.0 - th_b[inv_b]) ** 2) * (1.0 - np.maximum(_ed_f, 0.0)), 1e-6)
+        r_pql = u_b[inv_b] + (Cc - mu_u) / np.maximum(mu_u, 1e-12)
+        r_wbm = (B_ind @ (w * r_pql)) * inv_Wb
+        r_wh = sw_u * (r_pql - th_b[inv_b] * r_wbm[inv_b])
         if weights_dg is not None:
-            n_pos = np.maximum(np.sum(ow_c > 0.0, axis=0) - p, 1.0)
+            _w_pr = (ow_c > 0.0).astype(np.float64)
+            n_pos = np.maximum(np.sum(_w_pr, axis=0) - p, 1.0)
+            _den_wh = np.sum(_w_pr * (1.0 - h_gls) * _ed_re, axis=0)
         else:
             n_pos = nu_ind
-        s2_wh = np.sum(r_wh * r_wh, axis=0) / n_pos
+            _den_wh = np.sum((1.0 - h_gls) * _ed_re, axis=0)
+        s2_wh = np.where(_den_wh > 1e-4, np.sum(r_wh * r_wh, axis=0) / np.maximum(_den_wh, 1e-6), np.nan)
 
         beta_orig = R_inv @ beta
         finv_orig = _backtransform_cov(R_inv, Finv)
-        bc = beta_orig[p0:, :]  # (q, gc)
-        fcc = finv_orig[:, p0:, p0:]  # (gc, q, q)
+        bc = beta_orig[p0:, :]
+        fcc = finv_orig[:, p0:, p0:]
+
+        # Exact GL(q)-invariant block-clustered variance ratio on the B independent blocks!
+        if B >= 2:
+            M_c = np.einsum("ci,gij->gcj", R_inv[p0:, :], Finv)
+            A_dgc = np.einsum("gcj,dgj->dgc", M_c, X_wh)
+            # Exact unbiased between-block mean square of whitened residuals (uniform for q == 1 AND q >= 2):
+            X_wh_bsum = np.einsum("bd,dgi->bgi", B_ind, X_wh)  # (B, gc, p)
+            h_bet_bg = np.clip(np.einsum("bgi,gij,bgj->bg", X_wh_bsum, Finv, X_wh_bsum) / m_b[:, None], 0.0, 1.0)
+            p_bet_eff = np.clip(np.sum(h_bet_bg, axis=0), 1.0, float(B))  # (gc,)
+            df_b_raw = float(B) - p_bet_eff
+            df_b_cl = np.maximum(df_b_raw, 1.0)
+            r_wh_bsum = np.einsum("bd,dg->bg", B_ind, r_wh)  # (B, gc)
+            ss_bet_r = np.sum((r_wh_bsum * r_wh_bsum) / m_b[:, None], axis=0)
+            _ed_bet_b = B_mean @ _ed_re  # (B, gc)
+            _den_bet = np.sum((1.0 - h_bet_bg) * _ed_bet_b, axis=0)
+            s2_bet = np.where((df_b_raw >= 0.5) & (_den_bet > 1e-4), ss_bet_r / np.maximum(_den_bet, 1e-6), np.nan)
+            A_bm = np.einsum("bd,dgc->bgc", B_mean, A_dgc)
+            ss_tot_a = np.sum(A_dgc * A_dgc, axis=(0, 2))
+            ss_bet_a = np.sum(m_b[:, None, None] * (A_bm * A_bm), axis=(0, 2))
+            f_b_a = np.clip(ss_bet_a / np.maximum(ss_tot_a, 1e-30), 0.0, 1.0)
+            sat_bet = (f_b_a > 0.5) & (df_b_raw < 0.5)
+            _s2_comb = f_b_a * s2_bet + (1.0 - f_b_a) * s2_wh
+            s2_wh = np.where(sat_bet, np.nan, _s2_comb)
+            df_s2_out[s:e] = np.where(sat_bet, 0.0, f_b_a * df_b_cl + (1.0 - f_b_a) * n_pos)
+
         if q == 1:
-            dd = (bc[0] ** 2) / np.maximum(fcc[:, 0, 0], 1e-30)
+            dd_wald = (bc[0] ** 2) / np.maximum(fcc[:, 0, 0], 1e-30)
         else:
-            dd = np.empty(gc, dtype=np.float64)
+            dd_wald = np.empty(gc, dtype=np.float64)
             eye_q = 1e-12 * np.eye(q)
             for gi in range(gc):
-                dd[gi] = float(bc[:, gi] @ np.linalg.solve(fcc[gi] + eye_q, bc[:, gi]))
+                dd_wald[gi] = float(bc[:, gi] @ np.linalg.solve(fcc[gi] + eye_q, bc[:, gi]))
+
+        # Exact unpenalized random-intercept PQL deviance drop D_re(null) - D_re(full):
+        # Eliminates Firth 0.5*h pseudocount Wald explosion on zero-count shallow-arm genes (e.g. [0,0] vs 1 at 1,000x depth)
+        # while staying C^infty at rc=0 and preserving calibrated dd_wald on high-ICC and multi-covariate block designs.
+        X0s = Xs[:, :p0]
+        _c_int0 = np.linalg.lstsq(X0s, np.ones(Da, dtype=np.float64), rcond=None)[0]
+        _log_r0 = np.log(np.maximum(np.sum(ow_c * Cc, axis=0) / np.maximum(np.sum(ow_c * np.exp(log_L + off_c), axis=0), 1e-12), 1e-12))
+        beta0 = _c_int0[:, None] * _log_r0[None, :]
+        u_0 = np.zeros((B, gc), dtype=np.float64)
+        for _it0 in range(60):
+            eta0_f = np.clip(log_L + off_c + X0s @ beta0, -25.0, 25.0)
+            for _u0i in range(3):
+                eta0_u = np.clip(eta0_f + u_0[inv_b], -25.0, 25.0)
+                mu0_u = np.exp(eta0_u)
+                den0_u = np.maximum(k[:, None] + phic_w * mu0_u, 1e-12)
+                w0_u = ow_c * (mu0_u / den0_u)
+                g0_u = sig2_b_g[None, :] * (B_ind @ (ow_c * (Cc - mu0_u) / den0_u)) - u_0
+                H0_u = sig2_b_g[None, :] * (B_ind @ w0_u) + 1.0
+                u_0 = np.clip(u_0 + np.clip(g0_u / np.maximum(H0_u, 1e-12), -2.0, 2.0), -8.0, 8.0)
+            eta0_u = np.clip(eta0_f + u_0[inv_b], -25.0, 25.0)
+            mu0_u = np.exp(eta0_u)
+            den0_u = np.maximum(k[:, None] + phic_w * mu0_u, 1e-12)
+            w0 = ow_c * (mu0_u / den0_u)
+            W0_b = B_ind @ w0
+            sw0 = np.sqrt(np.maximum(w0, 0.0))
+            th0_b = 1.0 - 1.0 / np.sqrt(1.0 + sig2_b_g[None, :] * W0_b)
+            inv_W0b = np.where(W0_b > 1e-30, 1.0 / np.maximum(W0_b, 1e-30), 0.0)
+            X0_wbm = np.einsum("bd,dgi->bgi", B_ind, X0s[:, None, :] * w0[:, :, None], optimize=True) * inv_W0b[:, :, None]
+            X0_wh = sw0[:, :, None] * (X0s[:, None, :] - th0_b[inv_b, :, None] * X0_wbm[inv_b])
+            F0 = np.einsum("dgi,dgj->gij", X0_wh, X0_wh, optimize=True)
+            tr0 = np.maximum(1e-12 * np.trace(F0, axis1=1, axis2=2) / p0, 1e-15)
+            F0[:, np.arange(p0), np.arange(p0)] += tr0[:, None]
+            F0inv = np.linalg.inv(F0)
+            r0_sc = ow_c * (Cc - mu0_u) / den0_u
+            r0_w = np.where(w0 > 1e-30, r0_sc / np.maximum(w0, 1e-30), 0.0)
+            r0_wbm = (B_ind @ (w0 * r0_w)) * inv_W0b
+            r0_wh = sw0 * (r0_w - th0_b[inv_b] * r0_wbm[inv_b])
+            rhs0 = np.einsum("dgi,dg->gi", X0_wh, r0_wh, optimize=True)
+            st0 = np.einsum("gij,gj->ig", F0inv, rhs0, optimize=True)
+            mx0 = np.max(np.abs(st0), axis=0)
+            sc0 = np.where(mx0 > 2.0, 2.0 / np.maximum(mx0, 1e-12), 1.0)
+            beta0 = np.clip(beta0 + st0 * sc0[None, :], -20.0, 20.0)
+            if float(np.max(np.abs(st0 * sc0[None, :]))) < 1e-8:
+                break
+        eta0_f = np.clip(log_L + off_c + X0s @ beta0, -25.0, 25.0)
+        for _u0i in range(2):
+            eta0_u = np.clip(eta0_f + u_0[inv_b], -25.0, 25.0)
+            mu0_u = np.exp(eta0_u)
+            den0_u = np.maximum(k[:, None] + phic_w * mu0_u, 1e-12)
+            w0_u = ow_c * (mu0_u / den0_u)
+            g0_u = sig2_b_g[None, :] * (B_ind @ (ow_c * (Cc - mu0_u) / den0_u)) - u_0
+            H0_u = sig2_b_g[None, :] * (B_ind @ w0_u) + 1.0
+            u_0 = np.clip(u_0 + np.clip(g0_u / np.maximum(H0_u, 1e-12), -2.0, 2.0), -8.0, 8.0)
+        mu0_u = np.exp(np.clip(eta0_f + u_0[inv_b], -25.0, 25.0))
+        _D_null = np.sum(ow_c * _nb_dev_elem(mu0_u), axis=0) + np.where(sig2_b_g > 1e-30, np.sum(u_0 * u_0, axis=0) / np.maximum(sig2_b_g, 1e-30), 0.0)
+        _D_full = np.sum(ow_c * _dnb_f, axis=0) + np.where(sig2_b_g > 1e-30, np.sum(u_b * u_b, axis=0) / np.maximum(sig2_b_g, 1e-30), 0.0)
+        dd_lrt = np.maximum(_D_null - _D_full, 0.0)
+        dd = np.minimum(dd_wald, dd_lrt)
+
 
         beta_out[:, s:e] = beta_orig
         mu_out[:, s:e] = mu
-        w_out[:, s:e] = w
+        w_out[:, s:e] = ow_c * (mu / np.maximum(k[:, None] + phic * mu, 1e-12))
         h_out[:, s:e] = h_gls
         finv_out[s:e] = finv_orig
         s2_wh_out[s:e] = np.maximum(s2_wh, 0.0)
-        delta_D_out[s:e] = np.maximum(dd, 0.0)
+        delta_D_out[s:e] = np.where(df_s2_out[s:e] >= 0.5, np.maximum(dd, 0.0), 0.0)
         conv_out[s:e] = conv
 
     return {
         "beta": beta_out, "mu": mu_out, "w": w_out, "h": h_out,
-        "Finv": finv_out, "s2_wh": s2_wh_out, "delta_D": delta_D_out,
+        "Finv": finv_out, "s2_wh": s2_wh_out, "df_s2": df_s2_out, "delta_D": delta_D_out,
         "converged": conv_out,
     }
 
@@ -2448,6 +2755,20 @@ def fit_isocline_atom(
     # In a fixed-block cohort a stratum with no within-block residual df has no test or dispersion trend of its
     # own; its gauge still feeds the joint fit, which pools (stratum, block) residual df across strata.
     untested = cohort_block_mode == "fixed_schur" and block_mode != "fixed_schur"
+    if (not untested) and block_mode == "random_intercept" and bid_a is not None:
+        # Exact between-block saturation check: if contrast varies between blocks AND block-constant predictors
+        # already span all B_act blocks (e.g., 3 patients with ~ g + age), zero between-block residual df exists!
+        _B_ind_chk = np.zeros((B_act, Xa.shape[0]), dtype=np.float64)
+        _B_ind_chk[bid_a, np.arange(Xa.shape[0])] = 1.0
+        _B_mean_chk = _B_ind_chk / np.maximum(np.sum(_B_ind_chk, axis=1, keepdims=True), 1.0)
+        _X_bm = _B_mean_chk @ Xa
+        _X1_bm = _X_bm[:, p0:]
+        if float(np.linalg.norm(_X1_bm)) > 1e-10:
+            _col_dev = np.max(np.abs(Xa - _X_bm[bid_a]), axis=0)
+            _col_scl = np.maximum(np.max(np.abs(Xa), axis=0), 1.0)
+            _const_cols = _col_dev <= 1e-8 * _col_scl
+            if bool(np.any(_const_cols)) and _colnorm_matrix_rank(_X_bm[:, _const_cols]) >= B_act:
+                untested = True
 
     off_full = None if offset_dg is None else np.asarray(offset_dg, dtype=np.float64)
     wt_full = None if weights_dg is None else np.asarray(weights_dg, dtype=np.float64)
@@ -2559,7 +2880,7 @@ def fit_isocline_atom(
     block_icc = 0.0
     s2_wh_gls = None
     if block_mode == "random_intercept":
-        res_std_0 = (Ca - mu_full) / np.sqrt(np.maximum(mu_full * (ka[:, None] + phia * mu_full), 1e-12))
+        res_std_0 = np.log((Ca + 0.5) / np.maximum(mu_full + 0.5, 1e-12))
         re_df_ratio, block_icc, _, re_rho_g = _estimate_block_random_intercept_var_infl(
             res_std_0, w_full, Xa, Finv_full, bid_a, p0,
         )
@@ -2571,9 +2892,9 @@ def fit_isocline_atom(
                 offset_dg=off_a, weights_dg=wt_a, max_iter=100,
             )
             beta_full, mu_full, w_full, h_full = gls["beta"], gls["mu"], gls["w"], gls["h"]
-            Finv_full, s2_wh_gls, delta_D, conv_e = gls["Finv"], gls["s2_wh"], gls["delta_D"], gls["converged"]
+            Finv_full, s2_wh_gls, df_s2_gls, delta_D, conv_e = gls["Finv"], gls["s2_wh"], gls["df_s2"], gls["delta_D"], gls["converged"]
             if _re_it == 0:
-                res_std_u = (Ca - mu_full) / np.sqrt(np.maximum(mu_full * (ka[:, None] + phia * mu_full), 1e-12))
+                res_std_u = np.log((Ca + 0.5) / np.maximum(mu_full + 0.5, 1e-12))
                 re_df_ratio, block_icc, _, re_rho_g = _estimate_block_random_intercept_var_infl(
                     res_std_u, w_full, Xa, Finv_full, bid_a, p0, rho_fit=re_rho_g,
                 )
@@ -2587,15 +2908,18 @@ def fit_isocline_atom(
         white_rho=(re_rho_g if use_re_gls else None),
         mean_mu_eff=mean_mu_k4,
     )
-    v_donor_temp = v_donor / max(geff_ratio, 1e-4)
+    v_donor_temp = v_donor
 
     # Stage B Compositional Refinement: exact 1D asymmetric for q == 1, exact GL(q)-equivariant joint for q >= 2!
     extra_V_contrast = np.zeros((q, q), dtype=np.float64)
-    if gamma_override is None:
+    if (gamma_override is None) or (q == 1):
         if use_re_gls:
             se_var_scale_0 = np.full(Ge, max(float(np.nanmedian(s2_wh_gls)), 1e-4), dtype=np.float64)
         else:
-            se_var_scale_0 = np.ones(Ge, dtype=np.float64)
+            _df_p0 = np.sum((mu_full > 0.0) * np.maximum(1.0 - h_full, 1e-4), axis=0)
+            _s2_p0 = np.where(_df_p0 > 0.5, np.sum(w_full * (res_work * res_work), axis=0) / np.maximum(_df_p0, 0.5), np.nan)
+            _s2_med0 = float(np.nanmedian(_s2_p0)) if np.any(np.isfinite(_s2_p0)) else 1.0
+            se_var_scale_0 = np.full(Ge, max(_s2_med0, 1.0), dtype=np.float64)
 
         rate_m = np.median(Ca / np.maximum(La[:, None], 1e-12), axis=0)
         mu_null_m = (La[:, None] * rate_m[None, :]) / np.maximum(ka[:, None], 1e-12)
@@ -2622,13 +2946,19 @@ def fit_isocline_atom(
             xj_span = float(np.max(xj) - np.min(xj))
             if xj_span > 0.0:
                 se_span = np.sqrt(np.maximum(Finv_full[:, p0_eff, p0_eff] * se_var_scale_0 * (xj_span ** 2), 1e-12))
-                delta_c, var_dc = _contrast_mode_refinement(beta_full[p0_eff, :] * xj_span, se_span, geff_ratio, mu_eff=mu_harm_sb)
+                _sb_ctx = {
+                    "res_work": res_work, "w_full": w_full, "X_des": X_active_des,
+                    "bid_fixed": bid_active_fixed, "bid_random": (bid_a if use_re_gls else None),
+                    "gamma_a": gamma_d[active], "xj_span": float(xj_span),
+                }
+                delta_c, var_dc = _contrast_mode_refinement(beta_full[p0_eff, :] * xj_span, se_span, geff_ratio, mu_eff=mu_harm_sb, stage_b_ctx=_sb_ctx)
+                if var_dc > 0.0:
+                    extra_V_contrast[0, 0] = var_dc / (xj_span ** 2)
                 if abs(delta_c) > 1e-5:
                     delta_nat = delta_c / xj_span
                     gamma_adj_tot += -delta_nat * (xj - np.mean(xj))
-                    extra_V_contrast[0, 0] = var_dc / (xj_span ** 2)
                     any_shift = True
-        else:
+        elif gamma_override is None:
             X1_sb = T_sb
             Sigma_sb = Finv_full[:, p0_eff:, p0_eff:] * se_var_scale_0[:, None, None]
             delta_mv, V_mv, shifted_mv = _contrast_mode_refinement_mv(
@@ -2652,8 +2982,8 @@ def fit_isocline_atom(
                     offset_dg=off_a, weights_dg=wt_a, max_iter=100,
                 )
                 beta_full, mu_full, w_full, h_full = gls["beta"], gls["mu"], gls["w"], gls["h"]
-                Finv_full, s2_wh_gls, delta_D, conv_e = gls["Finv"], gls["s2_wh"], gls["delta_D"], gls["converged"]
-                res_std_u = (Ca - mu_full) / np.sqrt(np.maximum(mu_full * (ka[:, None] + phia * mu_full), 1e-12))
+                Finv_full, s2_wh_gls, df_s2_gls, delta_D, conv_e = gls["Finv"], gls["s2_wh"], gls["df_s2"], gls["delta_D"], gls["converged"]
+                res_std_u = np.log((Ca + 0.5) / np.maximum(mu_full + 0.5, 1e-12))
                 re_df_ratio, block_icc, _, re_rho_g = _estimate_block_random_intercept_var_infl(
                     res_std_u, w_full, Xa, Finv_full, bid_a, p0, rho_fit=re_rho_g,
                 )
@@ -2670,7 +3000,7 @@ def fit_isocline_atom(
                 white_rho=(re_rho_g if use_re_gls else None),
                 mean_mu_eff=mean_mu_k4,
             )
-            v_donor_temp = v_donor / max(geff_ratio, 1e-4)
+            v_donor_temp = v_donor
 
     if wt_a is not None:
         # Under precision weights Var(C) = (sigma^2 / w)(k*mu + phi*mu^2), exact scaled NB has k_eff=k/w, phi_eff=phi/w
@@ -2694,12 +3024,12 @@ def fit_isocline_atom(
 
     if use_re_gls:
         s2_raw = s2_wh_gls
+        df_eb_in = np.maximum(np.minimum(df_count * re_df_ratio, df_s2_gls), 0.5)
+        df_eff_use = np.maximum(np.minimum(df_eff * re_df_ratio, df_s2_gls), 0.5)
     else:
         s2_raw = np.where(denom_e > 1e-4, np.sum(dev_full, axis=0) / np.maximum(denom_e, 1e-6), np.nan)
-    # Estimate cross-gene prior (d0_vec, s2_prior) using undeflated sample df_count so heavy-tail
-    # kurtosis deflation does not double-subtract from robust log-dispersion variance and slam d0 -> 100.
-    # Then form BOTH s2_post and df_total self-consistently using the kurtosis-effective sample df_eff!
-    df_eb_in = np.maximum(df_count, 0.5)
+        df_eb_in = np.maximum(df_count, 0.5)
+        df_eff_use = df_eff
 
     log_mean = np.log1p(np.mean(Ca / La[:, None], axis=0) * np.median(La))
     mean_mu_eff = np.mean(mu_full / np.maximum(ka[:, None], 1e-12), axis=0)
@@ -2709,16 +3039,12 @@ def fit_isocline_atom(
     )
     d0_v = eb["d0_vec"]
     s2_p = eb["s2_prior"]
-    df_k4_tot = np.maximum(df_eff + d0_v, 0.5)
+    df_total = np.maximum(df_eff_use + d0_v, 0.5)
     s2_post = np.where(
         np.isfinite(s2_raw) & (s2_raw > 0.0),
-        (df_eff * s2_raw + d0_v * s2_p) / np.maximum(df_eff + d0_v, 1e-12),
+        (df_eff_use * s2_raw + d0_v * s2_p) / np.maximum(df_eff_use + d0_v, 1e-12),
         s2_p,
     )
-    if use_re_gls:
-        df_total = np.maximum(df_k4_tot * re_df_ratio, 0.5)
-    else:
-        df_total = df_k4_tot
 
 
     beta_c = beta_full[p0_eff:, :]
@@ -2750,7 +3076,39 @@ def fit_isocline_atom(
             gauge_infl = _invariant_gauge_inflation(s2_post, Finv_cc, V_gauge)
         else:
             gauge_infl = np.maximum(gauge_infl, _invariant_gauge_inflation(s2_post, Finv_cc, V_extra_b))
-    F_stat = (delta_D / q) / np.maximum(s2_post * gauge_infl, 1e-12)
+    # Continuous bounded effective-donor factor max(1.0, 2.0 / D_eff) in [1.0, 2.0]:
+    # Strictly 1.0 whenever every arm has >= 2 balanced donors (all bulk & balanced scRNA-seq),
+    # and strictly C^0-continuous as a donor's weight fades to 0+ (exact limit 2.0 == donor absent, zero endpoint cliff!).
+    s_arm_inv = np.ones(Ge, dtype=np.float64)
+    if q == 1 and (bid_active_fixed is None) and Da >= 3:
+        if use_re_gls and bid_a is not None:
+            _, _ib_sa = np.unique(bid_a, return_inverse=True)
+            _B_sa = int(np.max(_ib_sa)) + 1
+            if _B_sa >= 3:
+                _B_sa_ind = np.zeros((_B_sa, Da), dtype=np.float64)
+                _B_sa_ind[_ib_sa, np.arange(Da)] = 1.0
+                xc_unit = (_B_sa_ind @ X_active_des[:, -1]) / np.maximum(np.sum(_B_sa_ind, axis=1), 1.0)
+                w_unit = _B_sa_ind @ w_full
+            else:
+                xc_unit = np.empty(0, dtype=np.float64)
+                w_unit = np.empty((0, Ge), dtype=np.float64)
+        else:
+            xc_unit = X_active_des[:, -1]
+            w_unit = w_full
+        _xc_c = xc_unit - np.mean(xc_unit) if xc_unit.size > 0 else xc_unit
+        _xc_scl = max(float(np.max(np.abs(_xc_c))), 1e-30) if _xc_c.size > 0 else 1.0
+        _xc_norm = _xc_c / _xc_scl
+        u_xc = np.unique(np.round(_xc_norm, 8))
+        if len(u_xc) == 2:
+            d_eff_min = np.full(Ge, 2.0, dtype=np.float64)
+            for v_u in u_xc:
+                wu = w_unit[np.abs(_xc_norm - v_u) <= 1e-6]
+                w_s = np.sum(wu, axis=0)
+                w_s2 = np.sum(wu * wu, axis=0)
+                de_w = np.where(w_s2 > 1e-30, (w_s * w_s) / np.maximum(w_s2, 1e-30), 1.0)
+                d_eff_min = np.minimum(d_eff_min, de_w)
+            s_arm_inv = np.maximum(1.0, 2.0 / np.maximum(d_eff_min, 1.0)) ** 2
+    F_stat = (delta_D / q) / np.maximum(s2_post * gauge_infl * s_arm_inv, 1e-12)
 
     lfc_e = np.zeros(Ge)
     se_e = np.full(Ge, np.nan)
@@ -2759,7 +3117,9 @@ def fit_isocline_atom(
     if q == 1:
         inv_ln2 = 1.0 / np.log(2.0)
         lfc_e = beta_c[0] * inv_ln2
-        se_e = np.sqrt(np.maximum(s2_post * Finv_cc[:, 0, 0] + V_gauge[:, 0, 0], 1e-30)) * inv_ln2
+        se_e = np.sqrt(np.maximum((s2_post * Finv_cc[:, 0, 0] + V_gauge[:, 0, 0]) * s_arm_inv, 1e-30)) * inv_ln2
+        if use_re_gls:
+            se_e = np.maximum(se_e, np.abs(lfc_e) / np.sqrt(np.maximum(F_stat, 1.0)))
         if lfc_threshold > 0.0:
             abs_lfc = np.abs(lfc_e)
             t_hi = (abs_lfc - lfc_threshold) / np.maximum(se_e, 1e-12)
@@ -2865,6 +3225,7 @@ def fit_joint_stratum_global(
     block_id: np.ndarray | None = None,
     block_mode_stratum: str = "none",
     offset_dg: np.ndarray | None = None,
+    offset_kdg: np.ndarray | None = None,
     weights_dg: np.ndarray | None = None,
     lfc_threshold: float = 0.0,
     run_shrink: bool = True,
@@ -3049,6 +3410,8 @@ def fit_joint_stratum_global(
             g_idx = expr_idx[s:e]
             Cm = C_kdg[k_m[:, None], d_m[:, None], g_idx]
             offs_m = 0.0 if offset_dg is None else offset_dg[np.ix_(d_m, g_idx)]
+            if offset_kdg is not None:
+                offs_m = offs_m + offset_kdg[ik_obs[m][:, None], d_m[:, None], g_idx]
             if has_pg_kap:
                 kap_m = np.maximum(
                     1.0 + st_all["depth_ratio_kd"][k_m, d_m][:, None] * (st_all["kappa_kg"][k_m[:, None], g_idx] - 1.0),
@@ -3071,7 +3434,7 @@ def fit_joint_stratum_global(
 
         Cs = np.empty((N_obs, gc), dtype=np.float64)
         phis = np.empty((N_obs, gc), dtype=np.float64)
-        offs = offset_dg[np.ix_(d_obs, g_idx)].copy() if offset_dg is not None else None
+        offs = offset_dg[np.ix_(d_obs, g_idx)].copy() if offset_dg is not None else (np.zeros((N_obs, gc), dtype=np.float64) if offset_kdg is not None else None)
         kap_blk = np.ones((N_obs, gc), dtype=np.float64) if has_pg_kap else None
         for ik, k in enumerate(val_k):
             mk = (ik_obs == ik)
@@ -3079,6 +3442,8 @@ def fit_joint_stratum_global(
                 continue
             ds = d_obs[mk]
             Cs[mk] = C_kdg[k][np.ix_(ds, g_idx)]
+            if offset_kdg is not None:
+                offs[mk] += offset_kdg[ik][np.ix_(ds, g_idx)]
             phis[mk] = tau2_k[ik, g_idx][None, :] + rho_kd[k, ds][:, None] * psi_kg[k, g_idx][None, :]
             if has_pg_kap:
                 kap_blk[mk] = np.maximum(
@@ -3351,6 +3716,8 @@ def fit_companion_dispersion_test(
     pos_cnt_kd = st.get("pos_cnt_kd")
     q_c = X.shape[1] - p0
     has_fused = (sum_y2_kdg is not None) and (sum_ye_kdg is not None)
+    if float(st.get("frac_non_int", 0.0)) > 1e-4:
+        return p_disp, q_disp
     if (not has_fused and tile_ctx is None) or S2_kd is None or T3_kd is None or pos_cnt_kd is None or q_c != 1 or K == 0 or D < 4:
         return p_disp, q_disp
 
@@ -3643,6 +4010,13 @@ def fit_companion_dispersion_test(
                         (v0_p / float(n0)) ** 2 / (df0 + d0_eb) + (v1_p / float(n1)) ** 2 / (df1 + d0_eb),
                         1e-30,
                     )
+                    # Continuous bounded effective-donor scaling max(1.0, 2.0 / D_eff) in [1.0, 2.0] (applied AFTER df_w!)
+                    if blk_a is None:
+                        l0_d, l1_d = Lk_raw[m0], Lk_raw[m1]
+                        de0 = float((l0_d.sum() ** 2) / max(float((l0_d ** 2).sum()), 1e-30))
+                        de1 = float((l1_d.sum() ** 2) / max(float((l1_d ** 2).sum()), 1e-30))
+                        s_arm_d_inv = max(1.0, 2.0 / max(min(de0, de1), 1.0))
+                        se2 = se2 * s_arm_d_inv
                     t_stat = np.abs(mu1 - mu0) / np.sqrt(np.maximum(se2, 1e-30))
                     p_ok = np.clip(2.0 * stats.t.sf(t_stat, df_w), 0.0, 1.0)
                     p_k_mat[slot, ok_g] = np.where(np.isfinite(p_ok), p_ok, 1.0)

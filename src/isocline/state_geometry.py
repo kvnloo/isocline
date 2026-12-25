@@ -804,9 +804,22 @@ def _donor_valley_evidence(v: np.ndarray, d: np.ndarray, order: np.ndarray, t: i
     return float(score[best]), {"h": best + 2, "evidence": Z_mat[:, best], "donors": np.array(ids, dtype=int)}
 
 
-def _search_unimodal_split(X: np.ndarray, d: np.ndarray):
+def _search_unimodal_split(X: np.ndarray, d: np.ndarray, use_local_pr: bool = False):
     from ._backends import proposals_search_batch_cpp
     n, p = X.shape
+    if use_local_pr and p > 2 and n >= 4:
+        # Exact O(p)-rotation-, shift-, and scale-invariant local participation ratio p_loc = ceil((sum l)^2 / sum(l^2)):
+        # restricts BOTH the split search subspace and the MDL penalty cost(p_loc) 1-to-1 at child leaves so a 2-lineage
+        # child leaf is not penalized for 30+ dead orthogonal PCs from other organ lineages (while keeping full p at root).
+        Z_pr = X - X.mean(axis=0, keepdims=True)
+        l_pr, V_pr = np.linalg.eigh(Z_pr.T @ Z_pr)
+        l_pr = np.maximum(l_pr, 0.0)
+        ls_pr = float(np.sum(l_pr))
+        if ls_pr > 1e-30:
+            p_loc = max(1, min(p, int(np.ceil((ls_pr * ls_pr) / max(float(np.sum(l_pr * l_pr)), 1e-30)))))
+            if p_loc < p:
+                X = Z_pr @ V_pr[:, p - p_loc:]
+                p = p_loc
     u_d, d_dense = np.unique(d, return_inverse=True)
     D_loc = len(u_d)
     if D_loc < 2 or p == 0 or n < 2:
@@ -1065,7 +1078,7 @@ def _joint_unimodal_tree(
         take = work.pop()
         Xn = X[take]
         dn = d[take]
-        y, b = _search_unimodal_split(Xn, dn)
+        y, b = _search_unimodal_split(Xn, dn, use_local_pr=(len(take) < n_tot))
         b["split"] = y is not None
         trace.append(b)
         if y is None:

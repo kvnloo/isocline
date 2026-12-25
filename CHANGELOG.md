@@ -2,6 +2,19 @@
 
 All notable changes to Isocline (`isocline`).
 
+## [0.8.0] - 2026-12-23
+
+### Added
+- **Stage-B weighted signed VIF & O(D*G) 1-step Newton LOO jackknife** in compositional mode refinement: replaces unsigned cross-gene correlation inflation with an exact signed variance-inflation factor paired with a leave-one-donor/block-out Tukey jackknife and maximum-likelihood multi-start symmetric-slab EM, lifting Squair-5 AUCC@500 (`0.2519 -> 0.2654`) and Spearman correlation (`0.4758 -> 0.4918`), Schurch 12v12 recall (`0.4396 -> 0.7301` at `0.0188` FDP), Muscat recall (`0.5900 -> 0.6167` at `0.0000` FDP), and TMS aging-muscle discoveries (`147 -> 378`) while keeping WT yeast nulls at `[0, 0, 0, 0, 0]`.
+- **Exact BLAS-dgemv + KKT-gap SQUAREM acceleration** inside `asymmetric_ash_shrink`, speeding up Airway bulk DE `3.31x` (`28.53 s -> 8.61 s`), SEQC bulk DE `2.95x` (`17.99 s -> 6.10 s`), Schurch bulk DE `1.98x` (`7.82 s -> 3.95 s`), and `1M x 300` sparse raw `basis="auto"` faster than v0.7.0 (`18.07 s -> 16.18 s` at identical `3,587 MB` peak RSS) preserving `< 1e-5` posterior parity on balanced SEs (and up to `6.3e-3` posterior mean / `1.7e-3` `lfsr` difference under extreme SE spread).
+- **All-row-validated scale-free UMI recovery** for `normalize_total(S) + log1p`, `log1p(raw_counts)`, and unlogged `normalize_total(S)` across in-memory AND `backed="r"` `.h5ad` inputs, cutting Kong 5x depth-shift false calls from `360` (`11,638` dispersion) to `0 / 0` on `log1p` and from `35` (`9,037` dispersion) to `0 / 0` on unlogged `normalize_total(1e4)`.
+- **Arm-blind pooled PAVA binary 0/1 handling** across `basis="auto"`, `strata_key=`, `basis=None`, and `backed="r"` inputs with summed-stratum donor-level global summaries, cutting Kong 5x binary false calls from `1,318` to `18` (`pval_global`: `112 -> 65`; `strata_key=`: `1,805 -> 675`) while lifting Muscat binary recall (`0.4533 -> 0.4967` at `0.0000` FDP).
+- **Universal non-raw companion dispersion guard**: returns `NaN` for `pval_disp` / `padj_disp` on binary `0/1` and any unrecovered non-integer continuous inputs (`TPM`, `log2(x+1)`, subsetted normalized matrices), eliminating all non-raw dispersion false positives.
+- **Exact block-level random-intercept GLS degrees of freedom & global variance scaling**: cuts high-ICC (`r ~ 0.999`) repeated-measures false positives from `15/30` runs to `0/30` while keeping small-patient zero-ICC designs (`B = 6..12`) calibrated and eliminating chunk-boundary gene-order dependence above `1,024` genes.
+- **Continuous bounded effective-donor variance scaling** (`max(1, 2/D_eff)^2`) with exact `C^0` continuity as a donor fades to zero (shift- and scale-invariant across arbitrary arm codings, counting independent patient blocks under `block=`), paired with an orthonormal-invariant unpenalized random-intercept PQL deviance cap (`min(dd_wald, D_re(null) - D_re(full))`, with a unit-z LRT SE floor (`max(se_wald, |lfc| / sqrt(max(F_lrt, 1)))`) applied to `se`, `lfsr`, and `log2fc_shrunk` (and `lfc_threshold` p-values) without modifying `Finv`, donor influences, or `pval_global`) and unclipped smooth expected-deviance denominator `_ed_re = 1 - (1 - th_b)^2 * (1 - e_d)` under `block=`, improving Pancreas 28 (2v6) from `4.75` (worst `78`) to `2.68` (worst `39`) and cutting `de(..., block=)` unbalanced sparse-state `padj` and `lfsr` false calls across both `~ g` and covariate designs while preserving contrast-coding invariance.
+- **Child-leaf local eigen-subspace partitioning & consistent cell-weighted marginal shrinkage**: cuts 20-seed Stromal drop-out mean false calls (`53.45 -> 43.15`, `15/20` seeds zero) and guarantees zero sign contradictions between `log2fc` and `log2fc_shrunk`.
+- Duplicate `donor_key` validation moved ahead of `.isna()` check in `de()`; fixed `KeyError: 0` on 3-row binary matrices.
+
 ## [0.7.0] - 2026-12-23
 
 ### Key Upgrades
