@@ -270,6 +270,42 @@ def test_changes_are_found_in_molecules_and_in_reads(copies):
     assert (r.table["evidence"][:60].median() > 20 * r.table["evidence"][60:].median()) and r.table["lfsr"][:60].median() < 0.01
 
 
+def _summed(rng, G=900, D=16, K=3, bump=0.6):
+    """One row per donor and state. A third of the genes each at about 50, 3 and exactly one molecule. Nothing changes, but for arms that differ a little in some strong genes of state 0."""
+    arm, kind, rows = np.arange(D) % 2, np.arange(G) % 3, []
+    for k in range(K):
+        shift = np.where((kind == 0) & (rng.random(G) < 0.15) & (k == 0), rng.normal(0, bump, G), 0.0)
+        C = rng.poisson(np.where(kind == 0, 50.0, 3.0) * np.exp(rng.normal(0, 0.3, G) + rng.normal(0, 0.2, (D, G)) + np.outer(arm - 0.5, shift)))
+        C[:, kind == 2] = 0
+        C[rng.integers(0, D, np.sum(kind == 2)), np.flatnonzero(kind == 2)] = 1
+        rows.append(C)
+    obs = pd.DataFrame({"donor": np.tile([f"D{d}" for d in range(D)], K), "pair": np.tile([f"P{d // 2}" for d in range(D)], K), "arm": np.tile(np.where(arm, "b", "a"), K),
+                        "type": np.repeat([f"T{k}" for k in range(K)], D)}, index=[f"c{i}" for i in range(D * K)])
+    return ad.AnnData(sp.csr_matrix(np.vstack(rows).astype(np.float32)), obs=obs), kind == 2
+
+
+@pytest.mark.parametrize("design,backend", [("donors", "cpp"), ("donors", "numpy"), ("pairs", "cpp"), ("pairs and single donors", "cpp")])
+def test_p_values_of_a_state_do_not_depend_on_the_other_states(design, backend):
+    """Each state learns its own distribution of effects, so its p-values are those it has alone. With pairs and single donors a state has two comparisons."""
+    a, _ = _summed(np.random.default_rng(30), G=150)
+    if design == "pairs and single donors":
+        a = a[~a.obs["donor"].isin(["D1", "D3", "D4", "D6"])].copy()
+    fit = lambda x: isocline.de(x, "donor", "~ arm", "arm[T.b]", strata_key="type", block=None if design == "donors" else "pair", backend=backend)
+    together = fit(a)
+    assert ("_and_" in together.diagnostics["block_mode"]) == (design == "pairs and single donors")
+    for k in together.stratum_pval.index:
+        np.testing.assert_array_equal(together.stratum_pval.loc[k], fit(a[a.obs["type"] == k].copy()).stratum_pval.loc[k], err_msg=k)
+
+
+def test_one_state_with_changes_leaves_the_null_of_every_state():
+    """Evidence is larger throughout a state in which some genes change. Against a null shared by all states, its genes of one molecule were significant and the other states had no small p-values."""
+    a, one = _summed(np.random.default_rng(31))
+    p = isocline.de(a, "donor", "~ arm", "arm[T.b]", strata_key="type").stratum_pval.to_numpy()
+    small = (p < 0.05).mean(axis=1)
+    assert np.all(small > 0.02) and np.all(small < 0.1), small
+    assert np.all((p[:, one] < 0.05).mean(axis=1) < 0.05)
+
+
 def test_large_random_split_of_lognormal_donors_gives_no_calls():
     rng = np.random.default_rng(8)
     C, arm, _ = _counts(rng, 3000, 100, donor=0.9)

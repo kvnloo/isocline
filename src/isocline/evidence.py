@@ -1662,13 +1662,8 @@ def infer(st, states, X0, X1, *, block=None, off=None, wt=None, delta=0.0, cells
     result = {"states": out, "tested_states": tested_k, "gene": gene, "nodes": nodes, "used": used, "q": q, "kinds": {n["kind"] for n in nodes}}
     if not nodes:
         return result
-    single = [i for i in used if len(by_state[i]) == 1]
-    for i, p in zip(single, pooled_pvalues([by_state[i][0] for i in single], backend) if single else []):
-        out["pval"][i] = 1.0
-        out["pval"][i, by_state[i][0]["genes"]] = p
-    for i in used:
-        if i not in single:
-            out["pval"][i] = pvalues(by_state[i])[1]
+    for i in used:  # every state against its own null: the distribution of effects is learned per state, so evidence of two states is not on one scale
+        out["pval"][i] = pvalues(by_state[i])[1]
     if q == 1:
         best = np.full(G, -1.0)
         for i in used:
