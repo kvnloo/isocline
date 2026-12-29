@@ -343,17 +343,17 @@ class OrderedCells(_Squares):
     def __init__(self,Y,sample,state,K,D,lib):
         self.n,self.G=Y.shape;self.K,self.D=K,D
         self.group,self.gather,self.moment=kernels(lib)
-        self.indices=np.require(Y.indices,dtype=Y.indices.dtype,requirements='CA')
-        self.values=np.require(Y.data,dtype=Y.data.dtype,requirements='CA')
-        self.indptr=np.require(Y.indptr,dtype=np.int64,requirements='CA')
+        self.indices=np.require(Y.indices,dtype=Y.indices.dtype,requirements=['C', 'A'])
+        self.values=np.require(Y.data,dtype=Y.data.dtype,requirements=['C', 'A'])
+        self.indptr=np.require(Y.indptr,dtype=np.int64,requirements=['C', 'A'])
         self.arrays=_ptr_typed(self.indptr),ct.c_void_p(self.indices.ctypes.data),self.indices.itemsize,ct.c_void_p(self.values.ctypes.data),self.values.itemsize
-        self.d=np.require(sample,dtype=np.int64,requirements='CA');self.state=state
+        self.d=np.require(sample,dtype=np.int64,requirements=['C', 'A']);self.state=state
         self.initial=np.array(state,dtype=np.int64,order='C',copy=True)
         self.index=np.empty(K*D+1,np.int64);self.rows=np.empty(self.n,np.int64)
         self.ell=np.empty(self.n);self.cache=None;self.which=None
 
     def arrange(self,state):
-        s=np.require(state,dtype=np.int64,requirements='CA')
+        s=np.require(state,dtype=np.int64,requirements=['C', 'A'])
         if self.group(self.n,self.K,self.D,*map(address,(self.d,s,self.index,self.rows))):
             raise ValueError('Cell state or donor outside the count matrix.')
 

@@ -555,8 +555,8 @@ def csr_scan_cpp(csr):
     lib = _CPP_LIB if _CPP_LIB is not None else _load_cpp_lib()
     if lib is None or not hasattr(lib, "csr_scan_c") or csr.data.dtype not in (np.float32, np.float64):
         return None
-    ptr = np.require(csr.indptr, dtype=np.int64, requirements="CA")
-    data = np.require(csr.data, requirements="CA")
+    ptr = np.require(csr.indptr, dtype=np.int64, requirements=["C", "A"])
+    data = np.require(csr.data, requirements=["C", "A"])
     if ptr[0] != 0 or ptr[-1] > data.size or np.any(ptr[1:] < ptr[:-1]):
         raise ValueError("Invalid CSR row pointers")
     total, what = np.empty(csr.shape[0]), np.empty(5)
@@ -579,7 +579,7 @@ def umi_rows_cpp(csr, logged, tolerances, *, convert=False, steps=None, certific
     if lib is None or not hasattr(lib, 'umi_rows_c'):
         return None
     n = csr.shape[0]
-    ptr = np.require(csr.indptr, dtype=np.int64, requirements="CA")
+    ptr = np.require(csr.indptr, dtype=np.int64, requirements=["C", "A"])
     data = csr.data
     if (ptr.shape != (n + 1,) or ptr[0] != 0 or ptr[-1] > data.size
             or np.any(ptr[1:] < ptr[:-1]) or data.ndim != 1):
@@ -587,7 +587,7 @@ def umi_rows_cpp(csr, logged, tolerances, *, convert=False, steps=None, certific
     # CSR reserves may extend beyond the last logical entry.
     data = data[:ptr[-1]]
     compute = steps is None
-    steps = np.empty(n, dtype=np.float64) if compute else np.require(steps, dtype=np.float64, requirements="CA")
+    steps = np.empty(n, dtype=np.float64) if compute else np.require(steps, dtype=np.float64, requirements=["C", "A"])
     if steps.shape != (n,):
         raise ValueError('One UMI step per row is required')
     check = not convert or certificate is not None
@@ -606,7 +606,7 @@ def umi_rows_cpp(csr, logged, tolerances, *, convert=False, steps=None, certific
             # dtype=float64 matches the reference's cast *before* expm1.
             z = np.expm1(data[a:b], dtype=np.float64)
         else:
-            z = np.require(data[a:b], dtype=np.float64, requirements="CA")
+            z = np.require(data[a:b], dtype=np.float64, requirements=["C", "A"])
         if not np.all(np.isfinite(z)):
             return None
         work = np.empty_like(z) if compute else None
